@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections import OrderedDict
+import threading
 from typing_extensions import override
 import numpy as np
 import torch
@@ -35,6 +36,7 @@ _MAX_VISION_BATCH_IMAGES = 4
 _MAX_VISION_BATCH_PATCHES = 16384
 _hot_gpu_emb: OrderedDict[int, tuple[torch.Tensor, torch.cuda.Event | None, int]] = OrderedDict()
 _hot_gpu_emb_bytes = 0
+_hot_gpu_emb_lock = threading.Lock()
 
 
 def _put_hot_gpu_emb(mme: MMEmbedding, gpu_tensor: torch.Tensor, ready_ev: torch.cuda.Event | None):
@@ -43,15 +45,16 @@ def _put_hot_gpu_emb(mme: MMEmbedding, gpu_tensor: torch.Tensor, ready_ev: torch
     if nbytes > _HOT_GPU_EMB_MAX_BYTES:
         return
     key = id(mme)
-    old = _hot_gpu_emb.pop(key, None)
-    if old is not None:
-        _hot_gpu_emb_bytes -= old[2]
-    while _hot_gpu_emb and _hot_gpu_emb_bytes + nbytes > _HOT_GPU_EMB_MAX_BYTES:
-        _, (_, _, sz) = _hot_gpu_emb.popitem(last = False)
-        _hot_gpu_emb_bytes -= sz
-    _hot_gpu_emb[key] = (gpu_tensor, ready_ev, nbytes)
-    _hot_gpu_emb_bytes += nbytes
-    mme._hot_gpu_key = key
+    with _hot_gpu_emb_lock:
+        old = _hot_gpu_emb.pop(key, None)
+        if old is not None:
+            _hot_gpu_emb_bytes -= old[2]
+        while _hot_gpu_emb and _hot_gpu_emb_bytes + nbytes > _HOT_GPU_EMB_MAX_BYTES:
+            _, (_, _, sz) = _hot_gpu_emb.popitem(last = False)
+            _hot_gpu_emb_bytes -= sz
+        _hot_gpu_emb[key] = (gpu_tensor, ready_ev, nbytes)
+        _hot_gpu_emb_bytes += nbytes
+        mme._hot_gpu_key = key
 
 
 def get_hot_gpu_emb(
@@ -61,14 +64,15 @@ def get_hot_gpu_emb(
     key = getattr(mme, "_hot_gpu_key", None)
     if key is None:
         return None
-    entry = _hot_gpu_emb.get(key)
-    if entry is None:
-        return None
-    t, ev, _ = entry
-    if device is not None and t.device != device:
-        return None
-    _hot_gpu_emb.move_to_end(key)
-    return t, ev
+    with _hot_gpu_emb_lock:
+        entry = _hot_gpu_emb.get(key)
+        if entry is None:
+            return None
+        t, ev, _ = entry
+        if device is not None and t.device != device:
+            return None
+        _hot_gpu_emb.move_to_end(key)
+        return t, ev
 
 
 class Qwen3VLConfig(Config):
