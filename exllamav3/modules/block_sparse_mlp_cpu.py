@@ -673,14 +673,16 @@ class BlockSparseMLP_CPU:
         Expert ids ship in the worker's local range with -1 sentinels for GPU-resident
         picks."""
         self._split_prefill_gpu_counts = None
+        min_rows = 1 if getattr(self, "_split_codebook", (False, True)) == (True, False) \
+            else self.cpu_host.stream_min_rows
         if self._split_map is not None:
             self._split_submit_rows = bsz
             self._split_swap_tick()
-            if self._split_spares and bsz >= self.cpu_host.stream_min_rows and self._split_pending:
+            if self._split_spares and bsz >= min_rows and self._split_pending:
                 # The streamed prefill's stager reads worker slots a demotion may still be writing:
                 # let the transfers land first (a prefill step is long anyway)
                 self.cpu_host.promo_stream(self.device).synchronize()
-        if bsz < self.cpu_host.stream_min_rows:
+        if bsz < min_rows:
             # Fused fast path: one kernel does the map translate + staging writes straight
             # into the pinned slot, skipping the whole activation payload (and, downstream,
             # the worker compute and the readback) when no CPU expert was selected. Replaces
@@ -941,12 +943,17 @@ class BlockSparseMLP_CPU:
         cpu = torch.device("cpu")
         first = self.num_experts - split_k
 
-        # Same eligibility probes as the whole-layer path, on the tail experts
+        # Same eligibility probes as the whole-layer path, verified across all local experts
+        # because hot/cold permutation and dynamic swaps can move any expert into the offloaded slice.
+        all_projs = (self.gates if self.gated else []) + self.ups + self.downs
+        if all((l.key + ".mul1") in stc.tensor_file_map for l in all_projs):
+            self._split_codebook = (False, True)
+        elif all((l.key + ".mcg") in stc.tensor_file_map for l in all_projs):
+            self._split_codebook = (True, False)
+        else:
+            print(f" !! {self.key}: experts are not uniform mul1/mcg, CPU split skipped")
+            return False
         probe = ([self.gates[first]] if self.gated else []) + [self.ups[first], self.downs[first]]
-        for l in probe:
-            if stc.get_tensor(l.key + ".mul1", cpu, optional = True) is None:
-                print(f" !! {self.key}: experts are not mul1, CPU split skipped")
-                return False
         def hdr_shape(l):
             return stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
         for l in probe:
@@ -1061,6 +1068,7 @@ class BlockSparseMLP_CPU:
             aux = aux,
             interm_fp32 = self.interm_dtype == torch.float,
             act_limit2 = float(self.act_limit2 or 0.0),
+            codebook = self._split_codebook,
         )
 
         self._split_wfirst = wfirst
@@ -1079,7 +1087,8 @@ class BlockSparseMLP_CPU:
         self.routing_last = first
         self.cpu_split_first = first
         mode = ("promote-on-miss" if spares else "dynamic") if self._split_dynamic else "static"
-        print(f" -- CPU split experts (worker, {mode}): {self.key} "
+        cb_tag = ", mcg GPU-streamed" if self._split_codebook == (True, False) else ""
+        print(f" -- CPU split experts (worker, {mode}{cb_tag}): {self.key} "
               f"[{first}..{self.num_experts}) of {self.num_experts}"
               + (f", {spares} spare slots" if spares else "")
               + (", placement from saved profile" if getattr(self, "_split_seeded", False) else ""))

@@ -819,15 +819,15 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         # K8 on the AVX-512 tiers)
         swz = TUNING.swizzle
 
-        def rehome_trellis(t):
-            grp = cext.exl3_moe_cpu_swizzle_group(t.shape[2] / 16.0) if swz else 0
+        def rehome_trellis(t, use_swz = swz):
+            grp = cext.exl3_moe_cpu_swizzle_group(t.shape[2] / 16.0) if use_swz else 0
             pln = grp and cext.exl3_moe_cpu_planar_layout(t.shape[2] / 16.0)
             return arena.rehome(t, band_swizzle = grp, planar = pln)
 
         def nbytes(t):
             return t.numel() * t.element_size()
 
-        def rehome_experts(g, u, d):
+        def rehome_experts(g, u, d, use_swz = swz):
             """Per expert: the gate/up/down trellis tensors back to back (one contiguous
             expert block in (g, u, d) order, the layout the stager produces and the DMA unit
             of the pinned-arena streamed path), then the small aux tensors. Returns the
@@ -838,7 +838,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                 total = sum(nbytes(t[0]) for t in projs)
                 assert all(nbytes(t[0]) % 64 == 0 for t in projs), "trellis size not 64-byte aligned"
                 blocks.append(arena.reserve(total))
-                trellis = [rehome_trellis(t[0]) for t in projs]
+                trellis = [rehome_trellis(t[0], use_swz) for t in projs]
                 # The aux tensors' (chunk, offset, bytes) go to the parent with the block: a demotion
                 # (promote-on-miss) writes an expert's suh/svh/bias into the arena from the GPU
                 aux, locs = [], []
@@ -889,6 +889,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
         # GIL while its engine runs); a single worker thread keeps the arena writes in order
         from concurrent.futures import ThreadPoolExecutor
         rehome_pool = ThreadPoolExecutor(max_workers = 1)
+        layer_swz = []
         debug = bool(os.environ.get("EXL3_MOE_ARENA_DEBUG"))
         if debug:
             print(f" -- worker: affinity {len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else '?'} cpus, "
@@ -913,6 +914,8 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             if msg[0] == "layer":
                 t_layer = time.perf_counter()
                 spec = msg[1]
+                # mcg experts always stream to GPU kernels in native trellis order (no CPU swizzle).
+                use_swz = swz and spec.get("codebook", (False, True)) != (True, False)
                 num_experts = len(spec["up_keys"])
                 batch = TUNING.load_batch_experts or num_experts
                 g, u, d, blocks, auxlocs = [], [], [], [], []
@@ -936,7 +939,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     # The copy runs on the rehome thread while the next batch is fetched
                     if pending is not None:
                         collect(pending)
-                    pending = rehome_pool.submit(rehome_experts, bg, bu, bd)
+                    pending = rehome_pool.submit(rehome_experts, bg, bu, bd, use_swz)
                 if pending is not None:
                     collect(pending)
                 cext.exl3_moe_cpu_make_layer(
@@ -945,9 +948,10 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     [t[0] for t in d], [t[1] for t in d], [t[2] for t in d],
                     biases(g), biases(u), biases(d),
                     spec["activation"], spec["act_limit"], spec["act_limit2"],
-                    1 if swz else 0,
+                    1 if use_swz else 0,
                 )
                 layer_views.append((g, u, d))
+                layer_swz.append(use_swz)
                 if debug:
                     print(f" -- worker: layer {len(layer_views) - 1}: waited {t_wait * 1000:.0f} ms for the spec, "
                           f"loaded in {(time.perf_counter() - t_layer) * 1000:.0f} ms, done at {time.time():.3f}", flush = True)
@@ -978,12 +982,13 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             per projection, gate omitted for gateless layers), in place in the arena using
             the same packed representation as the initial rehome."""
             views = layer_views[li]
+            use_swz = layer_swz[li]
             projs = views if len(keys) == 3 else views[1:]
             for key, plist in zip(keys, projs):
                 v_tr, v_suh, v_svh, v_bias = plist[ei]
                 new = stc.get_tensor(key + ".trellis", cpu)
                 assert new.shape == v_tr.shape, f"install shape mismatch: {key}"
-                grp = cext.exl3_moe_cpu_swizzle_group(new.shape[2] / 16.0) if swz else 0
+                grp = cext.exl3_moe_cpu_swizzle_group(new.shape[2] / 16.0) if use_swz else 0
                 if grp:
                     _copy_repacked(v_tr, new, grp, cext.exl3_moe_cpu_planar_layout(new.shape[2] / 16.0))
                 else:
@@ -1377,7 +1382,8 @@ class MoeCpuHost:
                   flush = True)
 
     def register_layer(self, key, gate_keys, up_keys, down_keys, activation, act_limit, hi, ho, topk,
-                       proj_dims = None, aux = None, interm_fp32 = False, act_limit2 = 0.0):
+                       proj_dims = None, aux = None, interm_fp32 = False, act_limit2 = 0.0,
+                       codebook = (False, True)):
         if key in self.by_key:
             # Autosplit rollback retry: the child keeps its copy, reuse the index, but take
             # the re-fetched aux tensors: the retry runs on a different device, and the stored
@@ -1409,6 +1415,7 @@ class MoeCpuHost:
             num_experts = len(up_keys),
             proj_dims = proj_dims,
             interm_fp32 = interm_fp32,      # resident experts' gate/up output dtype (BlockSparseMLP interm_dtype)
+            codebook = codebook,            # (mcg, mul1)
         )
         if proj_dims is not None:
             # Deterministic per-expert byte layout (gate, up, down), mirrored by the worker's
@@ -1562,7 +1569,9 @@ class MoeCpuHost:
         kern = ext.exl3_moe_cpu_active_tier_display()
         print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
         # The worker was spawned before this and pins its own threads; keep the host off them
-        self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
+        # unless every layer is mcg (which only stages/DMAs weights and runs no CPU GEMM).
+        if not all(s.get("codebook", (False, True)) == (True, False) for s in self.specs):
+            self._affinity_counted = _apply_host_affinity(self.threads, TUNING.host_cores)
 
     def _start_watchdog(self):
         """
@@ -1831,9 +1840,10 @@ class MoeCpuHost:
         lay = spec.get("stream_layout")
         if lay is None:
             pd = spec["proj_dims"]
+            use_swz = TUNING.swizzle and spec.get("codebook", (False, True)) != (True, False)
             lay = []
             for nm in ("g", "u", "d"):
-                if pd.get(nm) and TUNING.swizzle:
+                if pd.get(nm) and use_swz:
                     K = pd[nm][2]
                     lay.append((int(ext.exl3_moe_cpu_swizzle_group(K)),
                                 int(ext.exl3_moe_cpu_planar_layout(K))))
@@ -1931,16 +1941,18 @@ class MoeCpuHost:
         self.sstate[key] = st
         return st
 
-    def _dq_linear(self, x, trellis_view, dims, suh, svh, bias, w_scratch, out_dtype = torch.half):
+    def _dq_linear(self, x, trellis_view, dims, suh, svh, bias, w_scratch, out_dtype = torch.half,
+                   codebook = (False, True)):
         """reconstruct-path linear: had_in(x * suh) @ W -> had_out * svh (+ bias). out_dtype
         follows the resident experts (fp32 for the down projection, the model's interm_dtype
         for gate/up): on models with massive activations the output-side Hadamard concentrates
         a 128-block past the fp16 range, and an in-place fp16 transform overflows to inf"""
         k, n, K = dims
+        mcg, mul1 = codebook
         xh = torch.empty_like(x)
         ext.had_r_128(x, xh, suh, None, 1.0)
         w = w_scratch[:k * n].view(k, n)
-        ext.reconstruct(w, trellis_view, K, False, True)
+        ext.reconstruct(w, trellis_view, K, mcg, mul1)
         y = torch.empty((x.shape[0], n), dtype = out_dtype, device = x.device)
         ext.hgemm(xh, w, y)
         ext.had_r_128(y, y, None, svh, 1.0)
@@ -2263,8 +2275,16 @@ class MoeCpuHost:
         after GPU-resident work completes to consume all streamed batches and collect tail.
         """
         spec = self.specs[layer_idx]
+        is_mcg = spec.get("codebook", (False, True)) == (True, False)
         rows = y.shape[0]
-        if (rows < self.stream_min_rows or spec.get("expert_bytes") is None
+        if is_mcg:
+            if (spec.get("expert_bytes") is None
+                    or spec["expert_bytes"] > self.wslot_size or layer_idx not in self.aux):
+                raise RuntimeError(
+                    f"mcg GPU-streamed offload requires expert_bytes <= wslot_size "
+                    f"({spec.get('expert_bytes')} vs {self.wslot_size}) and GPU aux tensors"
+                )
+        elif (rows < self.stream_min_rows or spec.get("expert_bytes") is None
                 or spec["expert_bytes"] > self.wslot_size or layer_idx not in self.aux):
             return self.submit(layer_idx, y, selected_experts, routing_weights), None
 
@@ -2281,14 +2301,15 @@ class MoeCpuHost:
                 counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
                 counts1_h = counts1.tolist()
                 neg, counts_h = counts1_h[0], counts1_h[1:]
-            streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"]]
+            min_count = 1 if is_mcg else st["stream_t"]
+            streamed = [e for e in range(E) if counts_h[e] >= min_count]
             total_cpu = sum(counts_h)
             n_str = sum(counts_h[e] for e in streamed)
             if TUNING.stream_debug:
                 print(f" -- stream L{layer_idx}: rows {rows}, streamed experts "
                       f"{len(streamed)}/{E}, assignments {n_str}/{total_cpu}")
             if not streamed:
-                return self.submit(layer_idx, y, selected_experts, routing_weights), None
+                return (None, None) if is_mcg else (self.submit(layer_idx, y, selected_experts, routing_weights), None)
 
             state = self._prepare_prefill_streamed(
                 layer_idx, y, selected_experts, routing_weights, spec, streamed, st,
@@ -2318,8 +2339,9 @@ class MoeCpuHost:
             gated = pd.get("g") is not None
             scales = {p: (aux["suh_" + p], aux["svh_" + p])
                       for p in (("g", "u", "d") if gated else ("u", "d"))}
+            cb = spec.get("codebook", (False, True))
             recon = BatchReconLayer(
-                pd.get("g"), pd["u"], pd["d"], (False, True), (False, True), (False, True),
+                pd.get("g"), pd["u"], pd["d"], cb, cb, cb,
                 spec["activation"], spec["act_limit"], device, scales,
                 act_limit2 = spec["act_limit2"])
             st["recon"][layer_idx] = recon
@@ -2350,7 +2372,8 @@ class MoeCpuHost:
         A = assignments
         # Plain CPU path: the fp32 output and the readback staging
         fixed = rows * h * 4 + min(self.cap_rows, rows) * h * 4
-        if (rows < self.stream_min_rows or spec.get("expert_bytes") is None
+        is_mcg = spec.get("codebook", (False, True)) == (True, False)
+        if ((not is_mcg and rows < self.stream_min_rows) or spec.get("expert_bytes") is None
                 or spec["expert_bytes"] > self.wslot_size or layer_idx not in self.aux):
             return fixed, 0
         aux = self.aux[layer_idx]
@@ -2534,11 +2557,13 @@ class MoeCpuHost:
                     wts = torch.cat([wseg for _, _, _, wseg in per_e]).half()
                     Ku, Kd = pd["u"][2], pd["d"][2]
                     Kg = pd["g"][2] if gated else Ku
+                    cb = spec.get("codebook", (False, True))
+                    mcg, mul1 = cb
                     fc = [c for c in batch_counts if c <= fused_t]
                     t1 = sum(1 for c in fc if 16 < c <= 32)
                     t2 = sum(1 for c in fc if c > 32)
                     tiers = [(t2, 33, fused_t, 64), (t1, 17, 32, 32), (len(fc) - t1 - t2, 1, 16, 16)] \
-                        if TUNING.mtile and (t1 or t2) else [(n_fused, 1, fused_t, 16)]
+                        if TUNING.mtile and mul1 and (t1 or t2) else [(n_fused, 1, fused_t, 16)]
                     for n_act, lo, hi, mt in tiers:
                         if not n_act:
                             continue
@@ -2554,7 +2579,7 @@ class MoeCpuHost:
                             spec["activation"], Kg, Ku, Kd,
                             tblt[0], tblt[1], tblt[2], tblt[3], tblt[4], tblt[5],
                             tblt[6], tblt[7], tblt[8],
-                            False, True, False, True, False, True,
+                            mcg, mul1, mcg, mul1, mcg, mul1,
                             float(spec["act_limit"] or 0.0), float(spec["act_limit2"] or 0.0),
                             n_act, None, None, lo, hi, mt, ord_t
                         )
@@ -2604,6 +2629,7 @@ class MoeCpuHost:
                         numel = (k // 16) * (n // 16) * int(16 * K)
                         return vslot[boff + off_b // 2 : boff + off_b // 2 + numel] \
                             .view(k // 16, n // 16, int(16 * K))
+                    cb = spec.get("codebook", (False, True))
                     idt = torch.float if spec.get("interm_fp32") else torch.half
                     n_e = idx.shape[0]
                     step = dq_sub if (dq_sub > 0 and n_e > dq_sub) else n_e
@@ -2618,11 +2644,11 @@ class MoeCpuHost:
                             gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
                                                  aux["suh_g"][e], aux["svh_g"][e],
                                                  aux["bias_g"][e] if aux.get("bias_g") else None,
-                                                 st["w_scratch"], out_dtype = idt)
+                                                 st["w_scratch"], out_dtype = idt, codebook = cb)
                         uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
                                              aux["suh_u"][e], aux["svh_u"][e],
                                              aux["bias_u"][e] if aux.get("bias_u") else None,
-                                             st["w_scratch"], out_dtype = idt)
+                                             st["w_scratch"], out_dtype = idt, codebook = cb)
                         del xg
                         a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
                         if gated:
@@ -2631,7 +2657,7 @@ class MoeCpuHost:
                         dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
                                              aux["suh_d"][e], aux["svh_d"][e],
                                              aux["bias_d"][e] if aux.get("bias_d") else None,
-                                             st["w_scratch"], out_dtype = torch.float)
+                                             st["w_scratch"], out_dtype = torch.float, codebook = cb)
                         del a
                         dy_h = dy[:, :h]
                         dy_h.mul_(we)

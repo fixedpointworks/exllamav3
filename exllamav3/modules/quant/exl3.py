@@ -174,7 +174,7 @@ class LinearEXL3:
     def _int8_prefill_eligible(self) -> bool:
         if int8_prefill_mode == 0 or not getattr(ext, "HAS_INT8_PREFILL", False):
             return False
-        if not (self.mul1 and not self.mcg and self.K <= int8_prefill_max_k):
+        if not ((bool(self.mul1) != bool(self.mcg)) and self.K <= int8_prefill_max_k):
             return False
         if self.in_features % 128 != 0 or self.out_features % 128 != 0:
             return False
@@ -228,7 +228,7 @@ class LinearEXL3:
             n_end = min(n_start + slice_n, self.out_features)
             n_slice = n_end - n_start
             wq = wq_[:self.in_features * n_slice].view(n_slice, self.in_features)
-            w_scale = ext.reconstruct_int8_slice(wq, self.trellis, self.K, False, True, n_start)
+            w_scale = ext.reconstruct_int8_slice(wq, self.trellis, self.K, self.mcg, self.mul1, n_start)
             y_slice = y_ if (n_start == 0 and n_end == self.out_features) else y_[:, n_start:n_end]
             svh_slice = self.svh if (n_start == 0 and n_end == self.out_features) else self.svh[n_start:n_end]
             if use_fused_igemm:

@@ -684,9 +684,9 @@ void BC_BlockSparseMLP::run_single_expert_dq
         bsz > 0 &&
         y.dtype() == at::kHalf &&
         (Hi % 128 == 0) && (I % 128 == 0) && (Ho % 128 == 0) &&
-        up_mul1 && !up_mcg && up_K <= max_k &&
-        down_mul1 && !down_mcg && down_K <= max_k &&
-        (!gated || (gate_mul1 && !gate_mcg && gate_K <= max_k)) &&
+        (up_mul1 != up_mcg) && up_K <= max_k &&
+        (down_mul1 != down_mcg) && down_K <= max_k &&
+        (!gated || ((gate_mul1 != gate_mcg) && gate_K <= max_k)) &&
         yh.is_contiguous() && yh.dtype() == at::kHalf &&
         dq_temp_up.is_contiguous() && dq_temp_down.is_contiguous() &&
         interm1.stride(1) == 1 && interm2.stride(1) == 1 && out.stride(1) == 1 &&
@@ -703,12 +703,12 @@ void BC_BlockSparseMLP::run_single_expert_dq
         if (gated)
         {
             had_r_128_quant_int8(y_c, xq, rs, gates[expert_idx]->suh, 1.0f);
-            float ws_g = reconstruct_int8_slice(wq_up, gates[expert_idx]->trellis, gate_K, false, true, 0);
+            float ws_g = reconstruct_int8_slice(wq_up, gates[expert_idx]->trellis, gate_K, gate_mcg, gate_mul1, 0);
             igemm_had_dequant(xq, wq_up, interm1, rs, gates[expert_idx]->svh, ws_g);
         }
 
         had_r_128_quant_int8(y_c, xq, rs, ups[expert_idx]->suh, 1.0f);
-        float ws_u = reconstruct_int8_slice(wq_up, ups[expert_idx]->trellis, up_K, false, true, 0);
+        float ws_u = reconstruct_int8_slice(wq_up, ups[expert_idx]->trellis, up_K, up_mcg, up_mul1, 0);
         igemm_had_dequant(xq, wq_up, interm2, rs, ups[expert_idx]->svh, ws_u);
 
         // Down input buffer in yh (disjoint from interm1/interm2/interm_a); allocate only if I > ~4*Hi
@@ -750,7 +750,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
         }
 
         at::Tensor wq_down = dq_temp_down.view(at::kChar).reshape({-1}).narrow(0, 0, Ho * I).view({Ho, I});
-        float ws_d = reconstruct_int8_slice(wq_down, downs[expert_idx]->trellis, down_K, false, true, 0);
+        float ws_d = reconstruct_int8_slice(wq_down, downs[expert_idx]->trellis, down_K, down_mcg, down_mul1, 0);
         igemm_had_dequant(xq_d, wq_down, out, rs_d, downs[expert_idx]->svh, ws_d);
         return;
     }

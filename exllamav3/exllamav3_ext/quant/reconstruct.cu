@@ -636,6 +636,18 @@ void reconstruct_batch
 // exact codebook is (byte_sum - 510.2683) * K_INV with K_INV = 1774 / 262144.
 // q = (byte_sum - 509) >> 2 maps [0, 1020] -> [-128, 127] with bin center 4*q + 510.5, zero clipping.
 static constexpr float RECON_INT8_SCALE_MUL1 = 4.0f * (1774.0f / 262144.0f);
+// Exact max |decode_3inst<1>(w)| across all 65,536 mcg entries is 3.94921875 (half 0x43e6).
+static constexpr float RECON_INT8_SCALE_MCG = 3.94921875f / 127.0f;
+static constexpr float RECON_INT8_INV_SCALE_MCG = 127.0f / 3.94921875f;
+
+__device__ __forceinline__ uint32_t mcg_pair_to_i8(uint32_t w0, uint32_t w1)
+{
+    half2 h = decode_3inst_2<1>(w0, w1);
+    float2 f = __half22float2(h);
+    int q0 = __float2int_rn(f.x * RECON_INT8_INV_SCALE_MCG);
+    int q1 = __float2int_rn(f.y * RECON_INT8_INV_SCALE_MCG);
+    return __byte_perm((uint32_t) q0, (uint32_t) q1, 0x0040u);
+}
 
 __device__ __forceinline__ uint32_t mul1_to_i8_byte(uint32_t w)
 {
@@ -665,7 +677,7 @@ __device__ __forceinline__ uint32_t mul1_to_i8_byte(uint32_t w)
 // Each of 8 warps loads and decodes 2 adjacent 16x16 n-tiles for one k-tile j = warp_id,
 // packs 4 contiguous k-bytes via a 1-lane shuffle, stages into bank-conflict-free s_out[32][36],
 // and all 256 threads issue one coalesced 16-byte int4 store (full 128-byte cache lines per row).
-template <int K, bool HALF = false>
+template <int K, int cb, bool HALF = false>
 __global__ __launch_bounds__(256)
 void reconstruct_int8_kernel
 (
@@ -705,10 +717,21 @@ void reconstruct_int8_kernel
     {
         uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
         dq_extract_w8_pre<K, HALF>(s_packed[warp_id][ni], dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
-        uint32_t p01 = __byte_perm(mul1_to_i8_byte(w0), mul1_to_i8_byte(w1), 0x0040u);
-        uint32_t p23 = __byte_perm(mul1_to_i8_byte(w2), mul1_to_i8_byte(w3), 0x0040u);
-        uint32_t p45 = __byte_perm(mul1_to_i8_byte(w4), mul1_to_i8_byte(w5), 0x0040u);
-        uint32_t p67 = __byte_perm(mul1_to_i8_byte(w6), mul1_to_i8_byte(w7), 0x0040u);
+        uint32_t p01, p23, p45, p67;
+        if constexpr (cb == 2)
+        {
+            p01 = __byte_perm(mul1_to_i8_byte(w0), mul1_to_i8_byte(w1), 0x0040u);
+            p23 = __byte_perm(mul1_to_i8_byte(w2), mul1_to_i8_byte(w3), 0x0040u);
+            p45 = __byte_perm(mul1_to_i8_byte(w4), mul1_to_i8_byte(w5), 0x0040u);
+            p67 = __byte_perm(mul1_to_i8_byte(w6), mul1_to_i8_byte(w7), 0x0040u);
+        }
+        else
+        {
+            p01 = mcg_pair_to_i8(w0, w1);
+            p23 = mcg_pair_to_i8(w2, w3);
+            p45 = mcg_pair_to_i8(w4, w5);
+            p67 = mcg_pair_to_i8(w6, w7);
+        }
 
         uint32_t q01 = __shfl_down_sync(0xFFFFFFFFu, p01, 1, 32);
         uint32_t q23 = __shfl_down_sync(0xFFFFFFFFu, p23, 1, 32);
@@ -736,9 +759,11 @@ void reconstruct_int8_kernel
 
 constexpr auto reconstruct_int8_kernel_instances = std::array
 {
-    reconstruct_int8_kernel<1>, reconstruct_int8_kernel<2>, reconstruct_int8_kernel<3>, reconstruct_int8_kernel<4>,
-    reconstruct_int8_kernel<5>, reconstruct_int8_kernel<6>, reconstruct_int8_kernel<7>, reconstruct_int8_kernel<8>,
-    reconstruct_int8_kernel<1, true>, reconstruct_int8_kernel<2, true>, reconstruct_int8_kernel<3, true>
+    reconstruct_int8_kernel<1, 2>, reconstruct_int8_kernel<2, 2>, reconstruct_int8_kernel<3, 2>, reconstruct_int8_kernel<4, 2>,
+    reconstruct_int8_kernel<5, 2>, reconstruct_int8_kernel<6, 2>, reconstruct_int8_kernel<7, 2>, reconstruct_int8_kernel<8, 2>,
+    reconstruct_int8_kernel<1, 2, true>, reconstruct_int8_kernel<2, 2, true>, reconstruct_int8_kernel<3, 2, true>,
+    reconstruct_int8_kernel<1, 1>, reconstruct_int8_kernel<2, 1>, reconstruct_int8_kernel<3, 1>, reconstruct_int8_kernel<4, 1>,
+    reconstruct_int8_kernel<5, 1>, reconstruct_int8_kernel<6, 1>, reconstruct_int8_kernel<7, 1>, reconstruct_int8_kernel<8, 1>
 };
 
 float reconstruct_int8_slice
@@ -756,7 +781,8 @@ float reconstruct_int8_slice
 
     const BitsK bk = bits_from_K(K_);
     const int K = bk.bits;
-    TORCH_CHECK(mul1 && !mcg, "reconstruct_int8_slice: requires the mul1 codebook");
+    TORCH_CHECK((mul1 != mcg) && (!bk.half || mul1),
+                "reconstruct_int8_slice: requires mul1 or mcg codebook (half-integer bitrates require mul1)");
     TORCH_CHECK_DTYPE(unpacked, kChar);
     TORCH_CHECK_DIM(unpacked, 2);
     TORCH_CHECK(unpacked.is_contiguous(), "reconstruct_int8_slice: unpacked must be contiguous [N_slice, K]");
@@ -773,14 +799,15 @@ float reconstruct_int8_slice
     TORCH_CHECK(n_offset >= 0, "reconstruct_int8_slice: n_offset must be non-negative");
     TORCH_CHECK(n_offset + size_n <= packed.size(1) * 16, "reconstruct_int8_slice: slice exceeds packed bounds");
 
+    const float w_scale = mcg ? RECON_INT8_SCALE_MCG : RECON_INT8_SCALE_MUL1;
     if (unpacked.numel() == 0)
-        return RECON_INT8_SCALE_MUL1;
+        return w_scale;
 
     int packed_n_offset = (int) (n_offset / 16);
     dim3 blockDim(256);
     dim3 gridDim(size_n / 32, size_k / 128);
 
-    int cbi = bk.half ? (8 + K - 1) : (K - 1);
+    int cbi = bk.half ? (8 + K - 1) : (mcg ? (11 + K - 1) : (K - 1));
     TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_int8_kernel_instances.size(),
                 "kernel index out of range: ", cbi);
 
@@ -794,5 +821,5 @@ float reconstruct_int8_slice
         size_k
     );
     cuda_check(cudaPeekAtLastError());
-    return RECON_INT8_SCALE_MUL1;
+    return w_scale;
 }
