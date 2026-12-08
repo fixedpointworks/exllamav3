@@ -152,6 +152,10 @@ class LLGuidanceFilter(Filter):
         self._check_error()
         return self._bitmask_torch
 
+    def forced_prefix(self, limit: int) -> list[int]:
+        """Suggested draft IDs. The target sampler must still verify every position."""
+        return self._matcher.compute_ff_tokens()[:limit] if self.is_active else []
+
     def is_completed(self) -> bool:
         return self._matcher.is_stopped()
 

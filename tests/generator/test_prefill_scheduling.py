@@ -9,6 +9,7 @@ steps, so only the scheduling in iterate() is exercised; Job.is_checkpoint_bound
 from types import SimpleNamespace
 import pytest
 from exllamav3.constants import PAGE_SIZE
+from exllamav3.generator.filter import LLGuidanceFilter
 from exllamav3.generator.generator import Generator
 from exllamav3.generator.job import Job
 from unittest.mock import Mock, patch
@@ -79,6 +80,29 @@ def test_shared_chunk_serves_one_prompt_per_iteration_in_turns():
     assert counts.gen == 4
     assert b.chunks == [512, 512] and c.chunks == [512, 512]
     assert a.chunks == [512] * 4   # a generating job keeps its bookkeeping call
+
+
+def test_structured_batch_returns_to_shared_prefill_when_an_unfiltered_job_joins():
+    ready, first, second = StubJob("ready", True), StubJob("first", False), StubJob("second", False)
+    g, _ = make_generator([ready, first, second], shared_chunk_size = 512, prefill_cooldown = 4)
+    g.max_chunk_size = 1024
+    g.structured_prefill_chunk_size = 2304
+    g.model = SimpleNamespace(caps = {})
+    g.mtp_draft = True
+    g.draft_recurrent = False
+    g.draft_model = SimpleNamespace(caps = {})
+    g.num_draft_tokens = g.draft_max_rows = 0
+    for job in g.active_jobs:
+        job.filters = [LLGuidanceFilter.__new__(LLGuidanceFilter)]
+        job.sequences = [SimpleNamespace(sequence_ids = range(900), kv_position = 0)]
+
+    run(g, 1)
+    assert first.chunks == [2304] and second.chunks == []
+    incoming = StubJob("unfiltered", True)
+    incoming.filters = []
+    g.active_jobs.append(incoming)
+    run(g, 6)
+    assert first.chunks == [2304, 512] and second.chunks == [512]
 
 
 def test_cooldown_spaces_prefill_passes_between_generation_steps():

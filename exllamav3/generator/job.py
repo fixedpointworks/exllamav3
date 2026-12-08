@@ -1437,7 +1437,7 @@ class Job:
         recurrent checkpoints when applicable. It emits progress events but does not sample new completion tokens.
 
         chunk_size, when given, bounds the forward pass of this call below the generator's max_chunk_size (prompt
-        ingestion alongside generating jobs). The cached-page skip still covers the full max_chunk_size window.
+        ingestion alongside generating jobs). An opted-in structured chunk may use the larger load buffer.
         """
 
         if self.time_first_prefill is None:
@@ -1452,7 +1452,10 @@ class Job:
             cp_pos = self.recurrent_state.position if self.recurrent_state is not None else -1
 
             prefill_start = seq.kv_position
-            prefill_end = seq.kv_position + self.generator.max_chunk_size
+            window = self.generator.max_chunk_size
+            if chunk_size is not None and chunk_size == self.generator.structured_prefill_chunk_size:
+                window = max(window, chunk_size)
+            prefill_end = seq.kv_position + window
             prefill_end = (prefill_end // PAGE_SIZE) * PAGE_SIZE
             prefill_end = min(prefill_end, len(seq.sequence_ids) - 1)
 

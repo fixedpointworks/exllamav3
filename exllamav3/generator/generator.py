@@ -21,7 +21,7 @@ from ..model.moe_cpu_host import set_moe_cpu_hot
 from ..modules.block_sparse_mlp_cpu import promote_tick
 from .job import Job
 from .pagetable import prev_ids
-from .filter import Filter
+from .filter import Filter, LLGuidanceFilter
 from concurrent.futures import ThreadPoolExecutor
 from .sampler import Sampler
 from .visualizer import CacheVisualizer
@@ -44,6 +44,7 @@ class Generator:
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
     # defaults keep iterate() valid on stubbed instances)
     sparse_head = None
+    structured_prefill_chunk_size = None
     _sparse_flag = False
     _decode_hot = False
 
@@ -81,6 +82,7 @@ class Generator:
         hybrid_draft_tokens: int = 0,
         draft_max_rows: int = 0,
         sparse_draft_head: int = 0,
+        structured_prefill_chunk_size: int | None = None,
         **kwargs
     ):
         """
@@ -154,6 +156,10 @@ class Generator:
             Ceiling on the number of decoding rows in a speculative round, counting the verified draft
             positions, i.e. bsz * (1 + draft tokens) (0 disables the ceiling). Draft length is capped when
             possible to keep the batch from exceeding the ceiling.
+
+        :param structured_prefill_chunk_size:
+            Optional prompt chunk for short single-sequence grammar-constrained jobs. Mixed or longer
+            batches use the normal scheduler. Model load buffers must support both chunk sizes.
 
         :param sparse_draft_head:
             Number of vocabulary columns in a dynamic sparse LM head for drafters that borrow the target's
@@ -327,6 +333,11 @@ class Generator:
             prefill_cooldown = 4
         assert prefill_cooldown >= 0, \
             "prefill_cooldown must not be negative"
+        if structured_prefill_chunk_size is not None and (
+            structured_prefill_chunk_size <= 0 or structured_prefill_chunk_size % PAGE_SIZE
+        ):
+            raise ValueError("structured_prefill_chunk_size must be a positive multiple of the page size")
+        self.structured_prefill_chunk_size = structured_prefill_chunk_size
         self.shared_chunk_size = shared_chunk_size
         self.prefill_cooldown = prefill_cooldown
         self.prefill_cooldown_left = 0
@@ -813,7 +824,22 @@ class Generator:
         prefilling = [job for job in self.active_jobs if not job.is_prefill_done()]
         chunk_size = None
         deferred = []
-        if prefilling and len(prefilling) < len(self.active_jobs) and \
+        structured = (
+            self.structured_prefill_chunk_size is not None
+            and self.pipeline is None and self.mtp_draft and not self.draft_recurrent
+            and not self.draft_model.caps.get("block_draft")
+            and not self.model.caps.get("atomic_mm_prefill") and not self.model.caps.get("mm_exact_chunks")
+            and all(
+                len(job.filters) == 1 and isinstance(job.filters[0], LLGuidanceFilter)
+                and len(job.sequences) == 1 and len(job.sequences[0].sequence_ids) <= 4096
+                for job in self.active_jobs
+            )
+        )
+        if structured and prefilling:
+            chunk_size = self.structured_prefill_chunk_size
+            if len(prefilling) < len(self.active_jobs):
+                deferred = prefilling[1:]
+        elif prefilling and len(prefilling) < len(self.active_jobs) and \
                 (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
             if self.shared_chunk_size < self.max_chunk_size:
                 chunk_size = self.shared_chunk_size
@@ -832,6 +858,10 @@ class Generator:
                 continue
             try:
                 job.prefill(results, chunk_size)
+                if structured and not job.is_prefill_done():
+                    seq = job.sequences[0]
+                    if 0 < len(seq.sequence_ids) - 1 - seq.kv_position < PAGE_SIZE:
+                        job.prefill(results, chunk_size)
             except Exception as e:
                 self.reap_failed_job(job, e, results)
 
@@ -846,7 +876,10 @@ class Generator:
             self.reap_pipeline_failures(results)
 
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
-        draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
+        if structured:
+            draft_window = self.row_limited(self.num_draft_tokens, 32)
+        else:
+            draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
             self._sparse_flag = self.sparse_head.round_flag()
@@ -857,7 +890,10 @@ class Generator:
             elif self.mtp_draft:
                 # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
                 set_moe_cpu_hot(self.model.config, text = True, draft = True)
-                draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
+                if structured and draft_window > 1:
+                    draft_tokens = self.iterate_structured_mtp(results, draft_window)
+                else:
+                    draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
                 set_moe_cpu_hot(self.model.config, text = True, draft = False)
             else:
                 draft_tokens = self.iterate_draftmodel_gen(results, draft_window)
@@ -1286,6 +1322,28 @@ class Generator:
         return self.draft_ids_pinned[:, :window]
 
 
+    def iterate_structured_mtp(self, results: list, window: int):
+        jobs = [job for job in self.active_jobs if job.is_prefill_done()]
+        forced = [job.filters[0].forced_prefix(window) if job.new_tokens >= 0 and not job.filters_suspended
+                  else [] for job in jobs]
+        # A long forced prefix on one row does not pay for a wide verify on the rest of the batch.
+        if not jobs or sum(min(4, len(ids)) for ids in forced) < 1.5 * len(jobs):
+            return self.iterate_draftmodel_mtp_gen(results, window)
+
+        # The first MTP step writes the draft cache at the current position. The normal verifier
+        # writes subsequent accepted positions from the target state and rejects any padding.
+        if self.iterate_draftmodel_mtp_gen(results, 1) is None:
+            return None
+        width = max(map(len, forced))
+        draft = self.draft_ids_pinned[:len(jobs), :width]
+        draft[:, 1:].zero_()
+        for row, ids in zip(draft, forced):
+            if ids:
+                row[:len(ids)] = torch.as_tensor(ids, dtype = draft.dtype)
+        self._draft_conf_round = None
+        return draft
+
+
     def iterate_draftmodel_mtp_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
@@ -1609,11 +1667,12 @@ class Generator:
             raise
 
 
-    def row_limited(self, window: int) -> int:
+    def row_limited(self, window: int, ceiling: int = 0) -> int:
         """
         Trim a draft window so that bsz * (1 + window) rows stay under draft_max_rows (see the constructor).
         """
-        if not self.draft_max_rows or not window:
+        max_rows = min(self.draft_max_rows, ceiling) if self.draft_max_rows and ceiling else self.draft_max_rows or ceiling
+        if not max_rows or not window:
             return window
         rows = 0
         for job in self.active_jobs:
@@ -1621,11 +1680,11 @@ class Generator:
                 rows += len(job.sequences)
         if rows < 1:
             return window
-        limited = min(window, max(0, self.draft_max_rows // rows - 1))
+        limited = min(window, max(0, max_rows // rows - 1))
         if window == self.num_draft_tokens and limited != self._draft_window_last:
             self._draft_window_last = limited
             logger.debug("draft_max_rows %d, %d rows: draft window %d",
-                         self.draft_max_rows, rows, limited)
+                         max_rows, rows, limited)
         return limited
 
     def iterate_hybrid_gen(self, draft_tokens: torch.Tensor | None, H: int):
