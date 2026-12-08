@@ -2008,21 +2008,25 @@ class Generator:
                 p1 = (end - 1) // PAGE_SIZE + 1
                 return {pages[i].page_index for i in range(p0, min(p1, len(pages)))}
 
-            # Group jobs with identical remaining chunk length, compatible RoPE/recurrent modes, and
-            # disjoint physical KV write pages within the token budget (prevents concurrent GPU writes
-            # to a shared cold prefix page while letting the deferred job reuse it once populated).
+            def _compatible(cand) -> bool:
+                c_job = cand[0]
+                if (c_job.alt_rope_freqs is not None) != lead_mrope:
+                    return False
+                if (c_job.recurrent_state is not None and c_job.recurrent_state.target is not None) != lead_rs:
+                    return False
+                return True
+
+            # Pass 1: exact equal-length batch (covers full prompts and unaligned final tails) with
+            # compatible RoPE/recurrent modes and disjoint physical KV write pages.
             group = [lead]
+            batch_step = lead_rem
             if lead_rem * 2 <= budget and len(plans) >= 2:
                 claimed_pages = _write_pages(lead_job, lead_s, lead_e)
                 for cand in plans[1:]:
                     if len(group) >= self.max_batch_size:
                         break
                     c_job, c_s, c_e, c_rl, c_rem = cand
-                    if c_rem != lead_rem:
-                        continue
-                    if (c_job.alt_rope_freqs is not None) != lead_mrope:
-                        continue
-                    if (c_job.recurrent_state is not None and c_job.recurrent_state.target is not None) != lead_rs:
+                    if c_rem != lead_rem or not _compatible(cand):
                         continue
                     if (len(group) + 1) * lead_rem > budget:
                         break
@@ -2032,9 +2036,50 @@ class Generator:
                     claimed_pages |= cand_pages
                     group.append(cand)
 
+            # Pass 2: page-aligned common-prefix chunk batch for mixed-length jobs or equal-length
+            # jobs larger than budget // 2. Only taken when batched tokens exceed running lead alone.
+            if (
+                len(group) < 2
+                and len(plans) >= 2
+                and lead_rem >= PAGE_SIZE
+                and (lead_s % PAGE_SIZE) == 0
+                and budget >= 2 * PAGE_SIZE
+            ):
+                cands = [
+                    cand for cand in plans[1:]
+                    if cand[4] >= PAGE_SIZE and (cand[1] % PAGE_SIZE) == 0 and _compatible(cand)
+                ]
+                cands.sort(key = lambda cand: -cand[4])
+                best_group = [lead]
+                best_step = lead_rem
+                best_tok = lead_rem
+                cur = [lead]
+                cur_min_rem = lead_rem
+                for cand in cands:
+                    if len(cur) >= self.max_batch_size:
+                        break
+                    c_job, c_s, _, _, c_rem = cand
+                    next_min = min(cur_min_rem, c_rem)
+                    step = min(next_min, budget // (len(cur) + 1)) // PAGE_SIZE * PAGE_SIZE
+                    if step < PAGE_SIZE:
+                        break
+                    cand_pages = _write_pages(c_job, c_s, c_s + step)
+                    if cand_pages and any(_write_pages(j, s, s + step) & cand_pages for j, s, _, _, _ in cur):
+                        continue
+                    cur.append(cand)
+                    cur_min_rem = next_min
+                    tok = len(cur) * step
+                    if tok > best_tok:
+                        best_tok = tok
+                        best_group = list(cur)
+                        best_step = step
+                if len(best_group) >= 2:
+                    group = best_group
+                    batch_step = best_step
+
             if len(group) >= 2:
                 batch_items = [
-                    (j, s, e, rl)
+                    (j, s, s + batch_step, rl if (s + batch_step) == e else False)
                     for j, s, e, rl, _ in group
                 ]
                 try:

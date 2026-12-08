@@ -1647,8 +1647,8 @@ class Job:
                 # spans of at most 280 tokens.)
                 # The mask covers only the prompt: a rewind replay chunk past it (generated tokens
                 # are never multimodal) must not index beyond the mask
+                ext_prefill_end = prefill_end
                 if atomic_mm_prefill:
-                    ext_prefill_end = prefill_end
                     while (
                         ext_prefill_end < len(seq.sequence_ids) - 1 and
                         ext_prefill_end < len(seq.multimodal_mask) and
@@ -1730,7 +1730,7 @@ class Job:
 
                 seq.kv_position = prefill_end
 
-                p2 = min(p1 + 1, len(seq.allocated_pages))
+                p2 = min((prefill_end + PAGE_SIZE - 1) // PAGE_SIZE, len(seq.allocated_pages))
                 for local_idx in range(p0, p2):
                     page = seq.allocated_pages[local_idx]
                     page.kv_position = min(max(prefill_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
@@ -1742,11 +1742,14 @@ class Job:
                     pf_b = min(local_idx * PAGE_SIZE + PAGE_SIZE, prefill_end)
                     pfp_a = pf_a - local_idx * PAGE_SIZE
                     pfp_b = pf_b - local_idx * PAGE_SIZE
-                    # The loop runs one page past the chunk; with a chunk ending mid-page
-                    # (exact multimodal chunking) that page starts after prefill_end
                     if pfp_b > pfp_a:
                         page.sequence[:, pfp_a:pfp_b].copy_(seq.sequence_ids.torch_slice(pf_a, pf_b))
                     page.can_revert = False
+
+                if ext_prefill_end > prefill_end:
+                    ext_p2 = min((ext_prefill_end + PAGE_SIZE - 1) // PAGE_SIZE, len(seq.allocated_pages))
+                    for local_idx in range(p2, ext_p2):
+                        seq.allocated_pages[local_idx].can_revert = False
 
                 # A full prompt page that prefill (re)built rather than reusing by hash (the page MTP leaves
                 # out of the cached prefix so one real token runs) was allocated under a random hash; give
@@ -1757,6 +1760,9 @@ class Job:
                     if page.kv_position == PAGE_SIZE and local_idx < len(seq.page_hashes) \
                             and page.phash != seq.page_hashes[local_idx]:
                         self.hash_completed_page(seq, local_idx)
+
+                if p2 > p0 and p2 < len(seq.allocated_pages) and prefill_end % PAGE_SIZE == 0:
+                    seq.allocated_pages[p2].prev_hash = seq.allocated_pages[p2 - 1].phash
 
                 progress += prefill_end - prefill_start
                 if self.sequences[0].kv_position >= len(seq.sequence_ids) - 1:
@@ -1869,11 +1875,10 @@ class Job:
         """
         seq = self.sequences[0]
         p0 = prefill_start // PAGE_SIZE
-        p1 = prefill_end // PAGE_SIZE
+        p2 = min((prefill_end + PAGE_SIZE - 1) // PAGE_SIZE, len(seq.allocated_pages))
 
         seq.kv_position = prefill_end
 
-        p2 = min(p1 + 1, len(seq.allocated_pages))
         for local_idx in range(p0, p2):
             page = seq.allocated_pages[local_idx]
             page.kv_position = min(max(prefill_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
@@ -1894,6 +1899,9 @@ class Job:
             if page.kv_position == PAGE_SIZE and local_idx < len(seq.page_hashes) \
                     and page.phash != seq.page_hashes[local_idx]:
                 self.hash_completed_page(seq, local_idx)
+
+        if p2 > p0 and p2 < len(seq.allocated_pages) and prefill_end % PAGE_SIZE == 0:
+            seq.allocated_pages[p2].prev_hash = seq.allocated_pages[p2 - 1].phash
 
         if seq.kv_position >= len(seq.sequence_ids) - 1:
             seq.prefill_complete = True

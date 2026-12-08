@@ -180,6 +180,220 @@ def test_equal_length_prefill_never_batches_overlapping_physical_kv_pages():
     assert b.chunks == [None]
 
 
+def test_large_equal_length_prefills_chunk_batch_within_budget():
+    # Four 2171-tok jobs under budget=4096: cannot batch full prompts (2 * 2171 > 4096),
+    # so Pass 2 batches two jobs at 2048 tokens (4096 total) instead of serializing all four.
+    jobs = [BatchStubJob(f"j{i}", False, 2171) for i in range(4)]
+    g, _ = make_generator(jobs, shared_chunk_size = 4096, prefill_cooldown = 0)
+    g.max_chunk_size = 4096
+    g.max_batch_size = 16
+    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    batches = []
+    def fake_run_batch(items, results):
+        batches.append([(j.name, s, e, rl) for j, s, e, rl in items])
+        for j, s, e, _ in items:
+            j.sequences[0].kv_position = e
+            if e >= j.length:
+                j.generating = True
+    g._run_prefill_batch = fake_run_batch
+
+    run(g, 1)
+    assert batches == [
+        [("j0", 0, 2048, False), ("j1", 0, 2048, False)],
+        [("j2", 0, 2048, False), ("j3", 0, 2048, False)],
+    ]
+    # Next iteration finishes all four 123-token equal-length tails in one Pass 1 batch.
+    run(g, 1)
+    assert batches[-1] == [
+        ("j0", 2048, 2171, False),
+        ("j1", 2048, 2171, False),
+        ("j2", 2048, 2171, False),
+        ("j3", 2048, 2171, False),
+    ]
+
+
+def test_mixed_length_prefills_batch_page_aligned_prefix():
+    # Mixed lengths: 838, 300, 729, 612 under budget=4096. Sorting candidates by remaining length
+    # lets (a, c, d) batch at 512 tokens (1536 total) instead of shrinking step to 256 for short b (1024).
+    a = BatchStubJob("a", False, 838)
+    b = BatchStubJob("b", False, 300)
+    c = BatchStubJob("c", False, 729)
+    d = BatchStubJob("d", False, 612)
+    g, _ = make_generator([a, b, c, d], shared_chunk_size = 4096, prefill_cooldown = 0)
+    g.max_chunk_size = 4096
+    g.max_batch_size = 16
+    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    batches = []
+    def fake_run_batch(items, results):
+        batches.append([(j.name, s, e, rl) for j, s, e, rl in items])
+        for j, s, e, _ in items:
+            j.sequences[0].kv_position = e
+            if e >= j.length:
+                j.generating = True
+    g._run_prefill_batch = fake_run_batch
+
+    run(g, 1)
+    assert batches == [[
+        ("a", 0, 512, False),
+        ("c", 0, 512, False),
+        ("d", 0, 512, False),
+    ]]
+    assert all(j.sequences[0].kv_position == 512 for j in (a, c, d))
+    assert b.chunks == [None]
+
+
+def test_mixed_length_chunk_batch_respects_page_overlap_and_recurrent_flag():
+    # Truncating a chunk before its planned recurrent_last_page clears rl; overlapping physical pages
+    # on the truncated prefix are excluded.
+    class RecStubJob(BatchStubJob):
+        def plan_prefill_chunk(self, chunk_size = None):
+            plan = super().plan_prefill_chunk(chunk_size)
+            if plan is None:
+                return None
+            return (plan[0], plan[1], True)
+
+    a = RecStubJob("a", False, 768)
+    b = RecStubJob("b", False, 768)
+    c = RecStubJob("c", False, 512)
+    a.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (1, 2, 3)]
+    b.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (1, 5, 6)]  # shares page 1 with a
+    c.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (10, 11)]
+    g, _ = make_generator([a, b, c], shared_chunk_size = 4096, prefill_cooldown = 0)
+    g.max_chunk_size = 4096
+    g.max_batch_size = 16
+    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    batches = []
+    def fake_run_batch(items, results):
+        batches.append([(j.name, s, e, rl) for j, s, e, rl in items])
+        for j, s, e, _ in items:
+            j.sequences[0].kv_position = e
+            if e >= j.length:
+                j.generating = True
+    g._run_prefill_batch = fake_run_batch
+
+    run(g, 1)
+    # a (768) skips overlapping b and batches with c (512) at 512 tokens (1024 > 768);
+    # truncated a clears rl while exact-end c preserves rl.
+    assert batches == [[("a", 0, 512, False), ("c", 0, 512, True)]]
+    assert b.chunks == [None]
+
+
+def test_serial_atomic_mm_prefill_clears_can_revert_on_extended_pages():
+    import torch
+
+    class FakeSeqIds:
+        def __init__(self, n):
+            self.data = torch.arange(n, dtype = torch.long).unsqueeze(0)
+        def __len__(self):
+            return self.data.shape[-1]
+        def torch_slice(self, a, b):
+            return self.data[:, a:b]
+
+    pages = [
+        SimpleNamespace(
+            kv_position = 0,
+            prev_hash = None,
+            phash = f"h{i}",
+            sequence = torch.zeros((1, PAGE_SIZE), dtype = torch.long),
+            can_revert = True,
+        )
+        for i in range(2)
+    ]
+    mask = [False] * (PAGE_SIZE - 8) + [True] * 32 + [False] * (PAGE_SIZE - 24)
+    seq = SimpleNamespace(
+        kv_position = 0,
+        prefill_complete = False,
+        sequence_ids = FakeSeqIds(2 * PAGE_SIZE + 1),
+        allocated_pages = pages,
+        page_hashes = ["h0", "h1"],
+        multimodal_mask = mask,
+        block_index_tensor = torch.tensor([[0, 1]], dtype = torch.int),
+    )
+    job = Job.__new__(Job)
+    job.sequences = [seq]
+    job.serial_number = 1
+    job.identifier = None
+    job.recurrent_state = None
+    job.embeddings = [SimpleNamespace()]
+    job.alt_rope_freqs = None
+    job.pagetable = SimpleNamespace(all_pages = [])
+    job.cached_pages = 0
+    job.cached_tokens = 0
+    job.time_enqueue = 0.0
+    job.time_enqueued = 0.0
+    job.time_first_prefill = None
+    job.generator = SimpleNamespace(
+        max_chunk_size = PAGE_SIZE,
+        recurrent_cache = None,
+        cache = object(),
+        draft_cache = None,
+        draft_model = None,
+        mtp_draft = False,
+        prev_ids = False,
+        pipeline = None,
+        model = SimpleNamespace(
+            caps = {"atomic_mm_prefill": True},
+            prefill = lambda input_ids, params: None,
+        ),
+    )
+
+    results = []
+    job.prefill(results, chunk_size = PAGE_SIZE)
+
+    assert pages[0].kv_position == PAGE_SIZE
+    assert pages[0].can_revert is False
+    assert pages[1].kv_position == 0
+    assert pages[1].can_revert is False
+    assert pages[1].prev_hash == "h0"
+
+
+def test_finish_prefill_chunk_preserves_following_page_on_page_boundary():
+    import torch
+
+    class FakeSeqIds:
+        def __init__(self, n):
+            self.data = torch.arange(n, dtype = torch.long).unsqueeze(0)
+        def __len__(self):
+            return self.data.shape[-1]
+        def torch_slice(self, a, b):
+            return self.data[:, a:b]
+
+    pages = [
+        SimpleNamespace(
+            kv_position = 0,
+            prev_hash = None,
+            phash = f"h{i}",
+            sequence = torch.zeros((1, PAGE_SIZE), dtype = torch.long),
+            can_revert = True,
+        )
+        for i in range(3)
+    ]
+    # Simulate another job in the same batch having already filled shared page 2.
+    pages[2].kv_position = PAGE_SIZE
+    seq = SimpleNamespace(
+        kv_position = 0,
+        prefill_complete = False,
+        sequence_ids = FakeSeqIds(3 * PAGE_SIZE + 1),
+        allocated_pages = pages,
+        page_hashes = ["h0", "h1", "h2"],
+    )
+    job = Job.__new__(Job)
+    job.sequences = [seq]
+    job.serial_number = 1
+    job.identifier = None
+    job.generator = SimpleNamespace(recurrent_cache = None)
+
+    results = []
+    job.finish_prefill_chunk(0, 2 * PAGE_SIZE, False, results)
+
+    assert pages[0].kv_position == PAGE_SIZE
+    assert pages[1].kv_position == PAGE_SIZE
+    assert pages[2].kv_position == PAGE_SIZE
+    assert pages[2].prev_hash == "h1"
+    assert seq.kv_position == 2 * PAGE_SIZE
+    assert seq.prefill_complete is False
+
+
 def test_plan_prefill_chunk_stamps_time_first_prefill_when_fully_cached():
     seq = SimpleNamespace(
         prefill_complete = False,
