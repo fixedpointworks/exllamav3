@@ -212,39 +212,63 @@ def test_large_equal_length_prefills_chunk_batch_within_budget():
     ]
 
 
-def test_mixed_length_prefills_batch_page_aligned_prefix():
-    # Mixed lengths: 838, 300, 729, 612 under budget=4096. Sorting candidates by remaining length
-    # lets (a, c, d) batch at 512 tokens (1536 total) instead of shrinking step to 256 for short b (1024).
+def test_mixed_length_single_chunk_prefills_are_not_split_while_multichunk_jobs_batch():
+    # Single-chunk mixed-length jobs (838, 729, 612) under budget=4096 must NOT be prefix-split
+    # because splitting creates distinct unaligned tails and increases total forward passes.
     a = BatchStubJob("a", False, 838)
-    b = BatchStubJob("b", False, 300)
-    c = BatchStubJob("c", False, 729)
-    d = BatchStubJob("d", False, 612)
-    g, _ = make_generator([a, b, c, d], shared_chunk_size = 4096, prefill_cooldown = 0)
+    b = BatchStubJob("b", False, 729)
+    c = BatchStubJob("c", False, 612)
+    g, _ = make_generator([a, b, c], shared_chunk_size = 4096, prefill_cooldown = 0)
     g.max_chunk_size = 4096
     g.max_batch_size = 16
     g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
     batches = []
+    g._run_prefill_batch = lambda items, results: batches.append(items)
+
+    run(g, 1)
+    assert batches == []
+    assert a.chunks == [None] and b.chunks == [None] and c.chunks == [None]
+
+    # Multi-chunk mixed-length jobs (planned end < total prompt length) already need multiple passes,
+    # so Pass 2 batches their page-aligned prefixes when total tokens exceed lead alone.
+    class ChunkedStubJob(BatchStubJob):
+        def __init__(self, name, length, planned_end):
+            super().__init__(name, False, length)
+            self.planned_end = planned_end
+
+        def plan_prefill_chunk(self, chunk_size = None):
+            if self.generating:
+                return None
+            start = self.sequences[0].kv_position
+            end = min(self.planned_end, self.length)
+            if chunk_size is not None:
+                end = min(end, start + chunk_size)
+            return (start, end, False)
+
+    m1 = ChunkedStubJob("m1", 1800, 1024)
+    m2 = ChunkedStubJob("m2", 1500, 768)
+    m3 = ChunkedStubJob("m3", 1300, 768)
+    g2, _ = make_generator([m1, m2, m3], shared_chunk_size = 1536, prefill_cooldown = 0)
+    g2.max_chunk_size = 1536
+    g2.max_batch_size = 16
+    g2.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    batches2 = []
     def fake_run_batch(items, results):
-        batches.append([(j.name, s, e, rl) for j, s, e, rl in items])
+        batches2.append([(j.name, s, e, rl) for j, s, e, rl in items])
         for j, s, e, _ in items:
             j.sequences[0].kv_position = e
             if e >= j.length:
                 j.generating = True
-    g._run_prefill_batch = fake_run_batch
+    g2._run_prefill_batch = fake_run_batch
 
-    run(g, 1)
-    assert batches == [[
-        ("a", 0, 512, False),
-        ("c", 0, 512, False),
-        ("d", 0, 512, False),
-    ]]
-    assert all(j.sequences[0].kv_position == 512 for j in (a, c, d))
-    assert b.chunks == [None]
+    run(g2, 1)
+    assert batches2 == [[("m1", 0, 768, False), ("m2", 0, 768, False)]]
+    assert m3.chunks == [None]
 
 
-def test_mixed_length_chunk_batch_respects_page_overlap_and_recurrent_flag():
-    # Truncating a chunk before its planned recurrent_last_page clears rl; overlapping physical pages
-    # on the truncated prefix are excluded.
+def test_chunk_batch_respects_page_overlap_and_recurrent_flag():
+    # Equal-length jobs larger than budget // 2 chunk-batch at page-aligned prefixes, skipping
+    # overlapping physical pages and clearing rl when truncated before planned end.
     class RecStubJob(BatchStubJob):
         def plan_prefill_chunk(self, chunk_size = None):
             plan = super().plan_prefill_chunk(chunk_size)
@@ -254,12 +278,12 @@ def test_mixed_length_chunk_batch_respects_page_overlap_and_recurrent_flag():
 
     a = RecStubJob("a", False, 768)
     b = RecStubJob("b", False, 768)
-    c = RecStubJob("c", False, 512)
+    c = RecStubJob("c", False, 768)
     a.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (1, 2, 3)]
     b.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (1, 5, 6)]  # shares page 1 with a
-    c.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (10, 11)]
-    g, _ = make_generator([a, b, c], shared_chunk_size = 4096, prefill_cooldown = 0)
-    g.max_chunk_size = 4096
+    c.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (10, 11, 12)]
+    g, _ = make_generator([a, b, c], shared_chunk_size = 1024, prefill_cooldown = 0)
+    g.max_chunk_size = 1024
     g.max_batch_size = 16
     g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
     batches = []
@@ -272,10 +296,17 @@ def test_mixed_length_chunk_batch_respects_page_overlap_and_recurrent_flag():
     g._run_prefill_batch = fake_run_batch
 
     run(g, 1)
-    # a (768) skips overlapping b and batches with c (512) at 512 tokens (1024 > 768);
-    # truncated a clears rl while exact-end c preserves rl.
-    assert batches == [[("a", 0, 512, False), ("c", 0, 512, True)]]
+    # a and c (768 each) cannot fit full prompt in budget=1024; b shares page 1 with a so a & c
+    # batch at 512 tokens (1024 > 768) with rl cleared on truncation.
+    assert batches == [[("a", 0, 512, False), ("c", 0, 512, False)]]
     assert b.chunks == [None]
+
+    # Next iteration finishes the equal 256-token tails in Pass 1 preserving rl=True.
+    a.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (1, 2, 3)]
+    c.sequences[0].allocated_pages = [SimpleNamespace(page_index = i) for i in (10, 11, 12)]
+    b.generating = True
+    run(g, 1)
+    assert batches[-1] == [("a", 512, 768, True), ("c", 512, 768, True)]
 
 
 def test_serial_atomic_mm_prefill_clears_can_revert_on_extended_pages():

@@ -2036,8 +2036,10 @@ class Generator:
                     claimed_pages |= cand_pages
                     group.append(cand)
 
-            # Pass 2: page-aligned common-prefix chunk batch for mixed-length jobs or equal-length
-            # jobs larger than budget // 2. Only taken when batched tokens exceed running lead alone.
+            # Pass 2: page-aligned common-prefix chunk batch for equal-length jobs larger than
+            # budget // 2 (whose equal remainders batch on the next pass) or multi-chunk jobs
+            # that already exceed a single chunk. Single-chunk jobs of distinct lengths are not
+            # split because prefix-chunking them leaves distinct tails and increases total passes.
             if (
                 len(group) < 2
                 and len(plans) >= 2
@@ -2045,9 +2047,16 @@ class Generator:
                 and (lead_s % PAGE_SIZE) == 0
                 and budget >= 2 * PAGE_SIZE
             ):
+                lead_chunked = lead_e < len(lead_job.sequences[0].sequence_ids) - 1
                 cands = [
                     cand for cand in plans[1:]
-                    if cand[4] >= PAGE_SIZE and (cand[1] % PAGE_SIZE) == 0 and _compatible(cand)
+                    if cand[4] >= PAGE_SIZE
+                    and (cand[1] % PAGE_SIZE) == 0
+                    and _compatible(cand)
+                    and (
+                        cand[4] == lead_rem
+                        or (lead_chunked and cand[2] < len(cand[0].sequences[0].sequence_ids) - 1)
+                    )
                 ]
                 cands.sort(key = lambda cand: -cand[4])
                 best_group = [lead]
