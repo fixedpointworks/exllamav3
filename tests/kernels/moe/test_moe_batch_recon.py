@@ -182,7 +182,7 @@ def test_batch_recon_layer_matches_per_expert(device, act, folded, ragged, stati
     layer = BatchReconLayer((k, n, K) if gated else None, (k, n, K), (n, k, K),
                             (False, True), (False, True), (False, True),
                             act, limit, device, scales, folded = folded, interm_fp32 = interm_fp32,
-                            act_limit2 = limit2, ragged = ragged)
+                            act_limit2 = limit2, ragged = ragged, int8 = False)
     assert layer.ragged == ragged
     y_ext = torch.cat([y, torch.zeros((1, k), dtype = torch.half, device = device)])
     out_ext = torch.zeros((rows + 1, k), dtype = torch.float, device = device)
@@ -337,4 +337,164 @@ def test_exl3_moe_rows_padded(device, dim):
         assert torch.equal(out[b, :c], x.index_select(0, tok_sorted[s : s + c]))
         if c < cmax:
             assert (out[b, c:] == 0).all()
+    _device_still_works(device)
+
+
+@pytest.mark.parametrize("K", [2, 3, 4, 8])
+@pytest.mark.parametrize("cb", [(False, True), (True, False)])
+@torch.inference_mode()
+def test_reconstruct_int8_batch(device, K, cb):
+    gen = torch.Generator().manual_seed(K * 17 + int(cb[0]))
+    k, n, B = 256, 384, 5
+    mats = [rand_trellis(k, n, K, gen, device) for _ in range(B)]
+    ref = torch.empty((B, n, k), dtype = torch.int8, device = device)
+    ws_ref = None
+    for b, t in enumerate(mats):
+        ws_ref = ext.reconstruct_int8_slice(ref[b], t, K, cb[0], cb[1], 0)
+    out = torch.empty((B, n, k), dtype = torch.int8, device = device)
+    ws_out = ext.reconstruct_int8_batch(out, ptr_table(mats, device), K, cb[0], cb[1])
+    torch.cuda.synchronize(device)
+    assert ws_out == ws_ref
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.half, torch.float])
+@torch.inference_mode()
+def test_igemm_had_ragged_matches_single(device, out_dtype):
+    if not getattr(ext, "HAS_IGEMM_RAGGED", False):
+        pytest.skip("igemm_had_ragged not in this build")
+    gen = torch.Generator().manual_seed(42 + int(out_dtype == torch.float))
+    counts = [1, 17, 64, 65, 131]
+    B, R, K, N = len(counts), sum(counts), 256, 384
+    a = torch.randint(-127, 128, (R, K), generator = gen, dtype = torch.int8).to(device)
+    b = torch.randint(-127, 128, (B, N, K), generator = gen, dtype = torch.int8).to(device)
+    rs = (torch.rand((R,), generator = gen) * 0.2 + 0.01).float().to(device)
+    svhs = [rand_scale(N, gen, device) for _ in range(B)]
+    svh_ptrs = ptr_table(svhs, device)
+    w_scale = 0.03125
+
+    ref = torch.empty((R, N), dtype = out_dtype, device = device)
+    r0 = 0
+    for e, c in enumerate(counts):
+        ext.igemm_had_dequant(a[r0 : r0 + c], b[e], ref[r0 : r0 + c], rs[r0 : r0 + c], svhs[e], w_scale)
+        r0 += c
+
+    got = torch.empty((R, N), dtype = out_dtype, device = device)
+    ext.igemm_had_ragged(a, b, got, rs, svh_ptrs, w_scale, counts)
+    torch.cuda.synchronize(device)
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("cb", [(False, True), (True, False)])
+@pytest.mark.parametrize("scratch_dtype", [torch.float, torch.half])
+@torch.inference_mode()
+def test_batch_recon_int8_ragged_matches_per_expert(device, cb, scratch_dtype):
+    if not getattr(ext, "HAS_IGEMM_RAGGED", False):
+        pytest.skip("igemm_had_ragged not in this build")
+    gen = torch.Generator().manual_seed(91 + int(cb[0]) * 7 + int(scratch_dtype == torch.half))
+    k, n, K = 256, 384, 3
+    E, rows = 6, 320
+    trell = {p: [rand_trellis(k if p != "d" else n, n if p != "d" else k, K, gen, device) for _ in range(E)]
+             for p in ("g", "u", "d")}
+    suh = {p: [rand_scale(k if p != "d" else n, gen, device) for _ in range(E)] for p in trell}
+    svh = {p: [rand_scale(n if p != "d" else k, gen, device) for _ in range(E)] for p in trell}
+    y = torch.randn((rows, k), generator = gen).half().to(device) * 0.5
+
+    TOPK = 2
+    pref = torch.tensor([0.35, 0.25, 0.18, 0.12, 0.06, 0.04])
+    sel = torch.stack([torch.multinomial(pref, TOPK, replacement = False, generator = gen) for _ in range(rows)])
+    lay = routing_layout(sel, torch.rand((rows, TOPK), generator = gen).half(), E)
+    tok = lay.token_sorted.to(device)
+    w = lay.weight_sorted.to(device)
+    counts = lay.expert_count[:E].tolist()
+    starts = lay.expert_start[:E].tolist()
+    flat_expert = lay.flat_e.to(device)
+    inv_order = lay.inv.to(device)
+    expert_start = lay.expert_start.to(device)
+
+    def lin_ref(p, e, x, out_dtype = torch.half):
+        W = torch.empty((trell[p][e].shape[0] * 16, trell[p][e].shape[1] * 16), dtype = torch.half, device = device)
+        ext.reconstruct(W, trell[p][e], K, cb[0], cb[1])
+        xh = torch.empty_like(x)
+        ext.had_r_128(x, xh, suh[p][e], None, 1.0)
+        yy = torch.empty((x.shape[0], W.shape[1]), dtype = out_dtype, device = device)
+        ext.hgemm_recon(xh, W, yy)
+        ext.had_r_128(yy, yy, None, svh[p][e], 1.0)
+        return yy
+
+    ref = torch.zeros((rows, k), dtype = torch.float, device = device)
+    for e in range(E):
+        if counts[e] == 0:
+            continue
+        idx = tok[starts[e] : starts[e] + counts[e]]
+        x = y.index_select(0, idx)
+        u = lin_ref("u", e, x, torch.half)
+        g = lin_ref("g", e, x, torch.half)
+        ext.silu_mul(g, u, u, 0.0)
+        d = lin_ref("d", e, u, torch.float)
+        ref.index_add_(0, idx, d * w[starts[e] : starts[e] + counts[e]].float().unsqueeze(1))
+
+    scales = {p: (suh[p], svh[p]) for p in trell}
+    layer = BatchReconLayer((k, n, K), (k, n, K), (n, k, K), cb, cb, cb,
+                            "silu", 0.0, device, scales, ragged = True, int8 = True)
+    assert layer.int8_ragged
+    layer.set_static_pointers(*[ptr_table(trell[p], device) for p in ("g", "u", "d")])
+    groups = layer.plan([e for e in range(E) if counts[e] > 0], lambda e: counts[e])
+
+    n_slots = sum(layer.layout([counts[e] for e in grp])[1] for grp in groups)
+    scratch = torch.empty((n_slots, k), dtype = scratch_dtype, device = device)
+    base = torch.zeros(E, dtype = torch.long)
+    kind = torch.zeros(E, dtype = torch.long)
+    slot = 0
+    for grp in groups:
+        offs, rows_g = layer.layout([counts[e] for e in grp])
+        for b, e in enumerate(grp):
+            base[e] = slot + offs[b]
+            kind[e] = 2
+        slot += rows_g
+    base, kind = base.to(device), kind.to(device)
+
+    out = torch.zeros((rows, k), dtype = torch.float, device = device)
+    out_ext = torch.zeros((rows + 1, k), dtype = torch.float, device = device)
+    slot = 0
+    for grp in groups:
+        rows_g = layer.layout([counts[e] for e in grp])[1]
+        layer.run_group(y, out_ext, tok, w, grp, [starts[e] for e in grp], [counts[e] for e in grp],
+                        out_slab = scratch[slot : slot + rows_g])
+        slot += rows_g
+    ext.exl3_moe_gather(out, scratch, flat_expert, inv_order, expert_start, base, kind, w)
+    torch.cuda.synchronize(device)
+
+    cos = torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim = 0).item()
+    assert cos > 0.998, f"INT8 ragged MoE cosine similarity too low: {cos}"
+    rel = (out - ref).norm().item() / (ref.norm().item() + 1e-6)
+    assert rel < 0.05, f"INT8 ragged MoE relative L2 error too high: {rel}"
+
+
+@torch.inference_mode()
+def test_int8_ragged_edge_cases(device):
+    if not getattr(ext, "HAS_IGEMM_RAGGED", False):
+        pytest.skip("igemm_had_ragged not in this build")
+    # Large Hadamard sum (~72408 > fp16 max 65504) must quantize cleanly to +127 without fp16 overflow
+    cols = 128
+    x = torch.full((1, cols), 6400.0, dtype = torch.half, device = device)
+    suh = torch.ones((cols,), dtype = torch.half, device = device)
+    tok = torch.zeros((1,), dtype = torch.long, device = device)
+    seg_start = torch.zeros((1,), dtype = torch.long, device = device)
+    seg_offsets = torch.tensor([0, 1], dtype = torch.long, device = device)
+    suh_ptrs = ptr_table([suh], device)
+    xq = torch.empty((1, cols), dtype = torch.int8, device = device)
+    rs = torch.empty((1,), dtype = torch.float, device = device)
+    ext.had_r_128_quant_int8_moe_rows(x, tok, seg_start, seg_offsets, suh_ptrs, xq, rs, None, None, None, 1.0)
+    torch.cuda.synchronize(device)
+    assert int(xq[0, 0].item()) == 127
+    assert torch.isfinite(rs).all()
+
+    # Misaligned output row stride must be rejected cleanly before kernel launch
+    a = torch.zeros((2, 128), dtype = torch.int8, device = device)
+    b = torch.zeros((1, 128, 128), dtype = torch.int8, device = device)
+    y_bad = torch.empty((2, 129), dtype = torch.float, device = device)[:, :128]
+    rs2 = torch.ones((2,), dtype = torch.float, device = device)
+    with pytest.raises(RuntimeError, match = "aligned"):
+        ext.igemm_had_ragged(a, b, y_bad, rs2, suh_ptrs, 1.0, [2])
     _device_still_works(device)

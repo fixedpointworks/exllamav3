@@ -69,3 +69,34 @@ void had_r_128_dequant_int32
     const c10::optional<at::Tensor>& post_scale,
     const float w_scale
 );
+
+// Ragged MoE input gather + per-expert suh + 128-point Hadamard + per-row int8 quant.
+// Optional second output fuses gate and up preparation into one read of x.
+void had_r_128_quant_int8_moe_rows
+(
+    const at::Tensor& x,
+    const at::Tensor& token_sorted,
+    const at::Tensor& seg_start,
+    const at::Tensor& seg_offsets,
+    const at::Tensor& suh_ptrs,
+    const at::Tensor& output,
+    const at::Tensor& row_scales,
+    const c10::optional<at::Tensor>& suh_ptrs_2,
+    const c10::optional<at::Tensor>& output_2,
+    const c10::optional<at::Tensor>& row_scales_2,
+    const float scale
+);
+
+// Ragged MoE gated activation + per-expert down suh + 128-point Hadamard + per-row int8 quant.
+void act_mul_had_r_128_quant_int8_ragged
+(
+    const at::Tensor& g,
+    const at::Tensor& u,
+    const at::Tensor& seg_offsets,
+    const at::Tensor& suh_ptrs,
+    const at::Tensor& output,
+    const at::Tensor& row_scales,
+    const int act_type,
+    const float act_limit,
+    const float scale
+);

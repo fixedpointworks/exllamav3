@@ -54,3 +54,19 @@ void igemm_had_dequant
     const c10::optional<at::Tensor>& svh,
     float w_scale
 );
+
+// Ragged INT8 Tensor-Core GEMM with fused output 128-point Hadamard + dequant + per-expert svh -> fp16/fp32.
+// a: [R, K] int8, b: [B, N, K] int8, y: [R, N] fp16/fp32, row_scales: [R] fp32, svh_ptrs: [B] int64.
+// Optional pre-built tiles [num_tiles, 4] int32 avoids redundant host->device staging across projections.
+// CUDA builds only (igemm_had.cu).
+void igemm_had_ragged
+(
+    at::Tensor a,
+    at::Tensor b,
+    at::Tensor y,
+    at::Tensor row_scales,
+    at::Tensor svh_ptrs,
+    float w_scale,
+    const std::vector<int64_t>& counts,
+    const c10::optional<at::Tensor>& tiles = c10::nullopt
+);

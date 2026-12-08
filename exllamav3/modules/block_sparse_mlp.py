@@ -15,7 +15,7 @@ from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
 from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
-from .moe_batch_recon import PAD_MAX, RECON_ROWS, worst_case_bytes
+from .moe_batch_recon import PAD_MAX, RECON_ROWS, RECON_INT8_MIN_ROWS, worst_case_bytes
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
@@ -1031,7 +1031,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         return host_to_device(torch.from_numpy(order), device)
 
     def _run_batch_recon(self, recon, y, fhs_ext, token_sorted, weight_sorted, expert_count_list, groups,
-                         scratch = None, tables = None):
+                         scratch = None, tables = None, slot_start = None):
         """Run the planned groups through the batched reconstruct tier. With a slot scratch each
         group's down projection lands in its slots (summed later by exl3_moe_gather); otherwise
         each group accumulates into fhs_ext (rows + 1, the last row a padding sink). Returns the
@@ -1055,9 +1055,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         handled = set()
         slot = None
         if scratch is not None:
-            # groups were laid out after the fused slots, in plan order, each as recon.layout gives it
-            slot = sum(c for c in expert_count_list[:self.num_local_experts or self.num_experts]
-                       if 0 < c <= self.fused_rows) if self.fused_mode_buffers is not None else 0
+            if slot_start is not None:
+                slot = slot_start
+            else:
+                # groups were laid out after the fused slots, in plan order, each as recon.layout gives it
+                slot = sum(c for c in expert_count_list[:self.num_local_experts or self.num_experts]
+                           if 0 < c <= self.fused_rows) if self.fused_mode_buffers is not None else 0
         off = 0
         for grp in groups:
             B = len(grp)
@@ -1373,36 +1376,41 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 recon = None
                 groups = []
                 min_rows = 0
+                fused_lim = self.fused_rows if fused_ok else 0
                 fmask = None
                 if expert_count_list is None:
                     fused_total = num_tokens * top_k
                 else:
                     import numpy as np
                     cf = cnt[:num_ex]
-                    fused_total = 0
-                    if fused_ok:
-                        min_rows = self.fused_rows
-                        fmask = (cf > 0) & (cf <= self.fused_rows)
-                        fused_total = int(cf[fmask].sum())
                     recon = self._batch_recon_layer(y)
+                    if recon is not None and recon.int8_ragged:
+                        fused_lim = min(fused_lim, RECON_INT8_MIN_ROWS)
+                    fused_total = 0
+                    if fused_ok and fused_lim > 0:
+                        min_rows = fused_lim
+                        fmask = (cf > 0) & (cf <= fused_lim)
+                        fused_total = int(cf[fmask].sum())
                     if recon is not None:
-                        lim = max(min_rows, TEMP_ROWS_GRAPH)
+                        lim = fused_lim if recon.int8_ragged else max(min_rows, TEMP_ROWS_GRAPH)
                         heavy = np.nonzero((cf > lim) & (cf <= recon.max_rows))[0].tolist()
                         if heavy:
                             groups = recon.plan(heavy, lambda e: expert_count_list[e])
                 # Deterministic accumulation (FUSED_DET): every assignment of the fused and
-                # batched tiers gets a slot in one fp32 scratch (fused experts: count rows each,
-                # weighted by the kernel; batched experts: their group's padded row count each,
-                # unweighted) and exl3_moe_gather sums each token's slots in k order, so identical
-                # inputs give identical outputs. On large prefill chunks where total slots exceed
-                # RECON_ROWS, groups run in waves reusing one bounded scratch buffer and gathering
-                # per wave (zero extra expert dequantizations, deterministic wave order).
+                # batched tiers gets a slot in one scratch buffer (fp16 when only INT8 ragged
+                # BatchRecon writes slots, fp32 otherwise; exl3_moe_gather accumulates in fp32
+                # in fixed k order). On large prefill chunks where total slots exceed the cap,
+                # groups run in waves reusing one bounded scratch buffer and gathering per wave.
                 scratch = tables = inv_order = None
                 wave_mode = False
                 group_waves = None
                 wave_tbls = None
                 fused_tbl = None
                 starts_d = None
+                split_f16_recon = (
+                    FUSED_DET and bool(groups) and recon is not None and recon.int8_ragged and
+                    self.interm_dtype == torch.half
+                )
                 if FUSED_DET and (fused_total or groups):
                     inv_order = torch.empty_like(order).scatter_(
                         0, order, torch.arange(A, device = order.device))
@@ -1418,15 +1426,17 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         E1 = len(expert_count_list)
                         starts_np = np.concatenate(([0], np.cumsum(cnt[:-1]))).astype(np.int64)
                         grp_layouts = [recon.layout([expert_count_list[e] for e in grp]) for grp in groups]
-                        total_slots = fused_total + sum(rg for _, rg in grp_layouts)
-                        if _moe_sub_chunk > 0 and groups and total_slots > RECON_ROWS:
+                        recon_slots = sum(rg for _, rg in grp_layouts)
+                        recon_rows_cap = RECON_ROWS * 2 if split_f16_recon else RECON_ROWS
+                        total_slots = recon_slots if split_f16_recon else (fused_total + recon_slots)
+                        if split_f16_recon or (_moe_sub_chunk > 0 and groups and total_slots > recon_rows_cap):
                             wave_mode = True
-                            # Pack groups into waves capped at RECON_ROWS (at least 1 group per wave)
+                            # Pack groups into waves capped at recon_rows_cap (at least 1 group per wave)
                             group_waves = []
                             cur_g = []
                             cur_s = 0
                             for grp, (offs, rows_g) in zip(groups, grp_layouts):
-                                if cur_g and cur_s + rows_g > RECON_ROWS:
+                                if cur_g and (_moe_sub_chunk > 0) and cur_s + rows_g > recon_rows_cap:
                                     group_waves.append((cur_g, cur_s))
                                     cur_g = []
                                     cur_s = 0
@@ -1434,7 +1444,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                 cur_s += rows_g
                             if cur_g:
                                 group_waves.append((cur_g, cur_s))
-                            max_wave_slots = max([fused_total] + [ws for _, ws in group_waves])
+                            max_wave_slots = max(ws for _, ws in group_waves)
                             # Pack starts + optional fused (base, kind) + all wave (base, kind) in one H2D
                             n_rows_tbl = 1 + (2 if fused_total else 0) + 2 * len(group_waves)
                             tbl_np = np.zeros((n_rows_tbl, E1), dtype = np.int64)
@@ -1459,12 +1469,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             if fused_total:
                                 fused_tbl = all_tbls[1:3]
                             wave_tbls = all_tbls[wave_row0:]
-                            scratch = torch.empty((max(max_wave_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                            if split_f16_recon:
+                                # Defer fp16 recon scratch allocation until after fused_scratch is freed
+                                # so the two slot buffers never coexist in VRAM
+                                scratch = None
+                            else:
+                                max_all = max(fused_total, max_wave_slots)
+                                scratch = torch.empty((max(max_all, 1), y.shape[1]), dtype = torch.float, device = y.device)
                         else:
                             base = np.zeros(E1, dtype = np.int64)
                             kind = np.zeros(E1, dtype = np.int64)
                             n_slots = 0
-                            if fused_ok:
+                            if fused_ok and fmask is not None:
                                 # Fused experts take count rows each, in expert order
                                 fc = np.where(fmask, cf, 0)
                                 base[:num_ex] = np.cumsum(fc) - fc
@@ -1477,7 +1493,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
                             scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
 
-                fused_scratch = (scratch[:fused_total] if wave_mode else scratch) if scratch is not None else None
+                if split_f16_recon and fused_total:
+                    fused_scratch = torch.empty((fused_total, y.shape[1]), dtype = torch.float, device = y.device)
+                else:
+                    fused_scratch = (scratch[:fused_total] if wave_mode else scratch) if scratch is not None else None
                 fused_base = fused_tbl[0] if wave_mode and fused_tbl is not None else (tables[0] if tables is not None else None)
                 def run_fused(num_active, count_lo = 1, count_hi = self.fused_rows, m_tile = 16, order = None):
                     # Gateless: the up module stands in for the gate pointer tables (the kernel
@@ -1530,20 +1549,25 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             # One launch per row tile over its expert range, largest first
                             t0 = int(cfm.shape[0]) - t1 - t2
                             if t2:
-                                run_fused(t2, MTILE_T2 + 1, self.fused_rows, 64,
-                                          self._fused_order(cf, MTILE_T2 + 1, self.fused_rows, y.device))
+                                run_fused(t2, MTILE_T2 + 1, fused_lim, 64,
+                                          self._fused_order(cf, MTILE_T2 + 1, fused_lim, y.device))
                             if t1:
-                                run_fused(t1, MTILE_T1 + 1, MTILE_T2, 32)
+                                run_fused(t1, MTILE_T1 + 1, min(MTILE_T2, fused_lim), 32)
                             if t0:
-                                run_fused(t0, 1, MTILE_T1, 16)
+                                run_fused(t0, 1, min(MTILE_T1, fused_lim), 16)
                         else:
-                            run_fused(int(cfm.shape[0]))
+                            run_fused(int(cfm.shape[0]), 1, fused_lim)
                     if wave_mode and fused_total:
-                        ext.exl3_moe_gather(final_hidden_states, scratch[:fused_total], flat_expert_local, inv_order,
+                        ext.exl3_moe_gather(final_hidden_states, fused_scratch, flat_expert_local, inv_order,
                                             starts_d[:num_ex], fused_tbl[0, :num_ex], fused_tbl[1, :num_ex], weight_sorted)
+                        if split_f16_recon:
+                            del fused_scratch
+                            fused_scratch = None
                 # Batched reconstruct tier (into slots when deterministic, else accumulating)
                 batched = ()
                 if wave_mode:
+                    if split_f16_recon:
+                        scratch = torch.empty((max(max_wave_slots, 1), y.shape[1]), dtype = torch.half, device = y.device)
                     y_c = y if y.is_contiguous() else y.contiguous()
                     starts_list = [0]
                     for c in expert_count_list:
@@ -1572,7 +1596,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     if groups:
                         batched = self._run_batch_recon(
                             recon, y, fhs_ext, token_sorted, weight_sorted, expert_count_list, groups,
-                            scratch, tables)
+                            scratch, tables, slot_start = fused_total)
                     # One fixed-order gather over every slot
                     if scratch is not None:
                         ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,

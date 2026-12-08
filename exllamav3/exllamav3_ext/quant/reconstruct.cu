@@ -823,3 +823,153 @@ float reconstruct_int8_slice
     cuda_check(cudaPeekAtLastError());
     return w_scale;
 }
+
+template <int K, int cb, bool HALF = false>
+__global__ __launch_bounds__(256)
+void reconstruct_int8_batch_kernel
+(
+    int8_t* __restrict__ g_unpacked,
+    const uintptr_t* __restrict__ g_packed_ptrs,
+    int packed_blocks_n,
+    int size_n,
+    int size_k
+)
+{
+    constexpr int packed_size = 16 * K + (HALF ? 8 : 0);
+    constexpr int row_int4 = 2 * (packed_size / 8);
+
+    int b = blockIdx.z;
+    const uint16_t* g_packed = (const uint16_t*) g_packed_ptrs[b];
+    int8_t* dst_base = g_unpacked + (size_t) b * size_n * size_k;
+
+    int t = threadIdx.x;
+    int lane_id = t & 31;
+    int warp_id = t >> 5;
+    int kb = blockIdx.y;
+    int nb = blockIdx.x;
+
+    __shared__ uint32_t s_packed[8][2][packed_size / 2];
+    __shared__ uint32_t s_out[32][36];
+
+    const uint16_t* gp = g_packed +
+        ((size_t) (kb * 8 + warp_id) * packed_blocks_n + nb * 2) * packed_size;
+    if (lane_id < row_int4)
+        ((int4*) s_packed[warp_id])[lane_id] = ((const int4*) gp)[lane_id];
+    __syncwarp();
+
+    const DqLaneMeta<K, HALF> dq_meta(lane_id);
+    const int col0 = lane_id >> 2;
+    const int k_u32_0 = warp_id * 4 + ((lane_id & 2) >> 1);
+    const int k_u32_1 = k_u32_0 + 2;
+
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+    {
+        uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+        dq_extract_w8_pre<K, HALF>(s_packed[warp_id][ni], dq_meta, w0, w1, w2, w3, w4, w5, w6, w7);
+        uint32_t p01, p23, p45, p67;
+        if constexpr (cb == 2)
+        {
+            p01 = __byte_perm(mul1_to_i8_byte(w0), mul1_to_i8_byte(w1), 0x0040u);
+            p23 = __byte_perm(mul1_to_i8_byte(w2), mul1_to_i8_byte(w3), 0x0040u);
+            p45 = __byte_perm(mul1_to_i8_byte(w4), mul1_to_i8_byte(w5), 0x0040u);
+            p67 = __byte_perm(mul1_to_i8_byte(w6), mul1_to_i8_byte(w7), 0x0040u);
+        }
+        else
+        {
+            p01 = mcg_pair_to_i8(w0, w1);
+            p23 = mcg_pair_to_i8(w2, w3);
+            p45 = mcg_pair_to_i8(w4, w5);
+            p67 = mcg_pair_to_i8(w6, w7);
+        }
+
+        uint32_t q01 = __shfl_down_sync(0xFFFFFFFFu, p01, 1, 32);
+        uint32_t q23 = __shfl_down_sync(0xFFFFFFFFu, p23, 1, 32);
+        uint32_t q45 = __shfl_down_sync(0xFFFFFFFFu, p45, 1, 32);
+        uint32_t q67 = __shfl_down_sync(0xFFFFFFFFu, p67, 1, 32);
+
+        if (!(lane_id & 1))
+        {
+            int row_n0 = ni * 16 + col0;
+            int row_n1 = row_n0 + 8;
+            s_out[row_n0][k_u32_0] = __byte_perm(p01, q01, 0x5410u);
+            s_out[row_n0][k_u32_1] = __byte_perm(p23, q23, 0x5410u);
+            s_out[row_n1][k_u32_0] = __byte_perm(p45, q45, 0x5410u);
+            s_out[row_n1][k_u32_1] = __byte_perm(p67, q67, 0x5410u);
+        }
+    }
+    __syncthreads();
+
+    int row_n = t >> 3;
+    int vec_k = t & 7;
+    int4 val = ((const int4*) s_out[row_n])[vec_k];
+    int4* dst = ((int4*) dst_base) + (size_t) (nb * 32 + row_n) * (size_k >> 4) + (kb * 8 + vec_k);
+    *dst = val;
+}
+
+constexpr auto reconstruct_int8_batch_kernel_instances = std::array
+{
+    reconstruct_int8_batch_kernel<1, 2>, reconstruct_int8_batch_kernel<2, 2>, reconstruct_int8_batch_kernel<3, 2>, reconstruct_int8_batch_kernel<4, 2>,
+    reconstruct_int8_batch_kernel<5, 2>, reconstruct_int8_batch_kernel<6, 2>, reconstruct_int8_batch_kernel<7, 2>, reconstruct_int8_batch_kernel<8, 2>,
+    reconstruct_int8_batch_kernel<1, 2, true>, reconstruct_int8_batch_kernel<2, 2, true>, reconstruct_int8_batch_kernel<3, 2, true>,
+    reconstruct_int8_batch_kernel<1, 1>, reconstruct_int8_batch_kernel<2, 1>, reconstruct_int8_batch_kernel<3, 1>, reconstruct_int8_batch_kernel<4, 1>,
+    reconstruct_int8_batch_kernel<5, 1>, reconstruct_int8_batch_kernel<6, 1>, reconstruct_int8_batch_kernel<7, 1>, reconstruct_int8_batch_kernel<8, 1>
+};
+
+float reconstruct_int8_batch
+(
+    at::Tensor unpacked,
+    at::Tensor packed_ptrs,
+    float K_,
+    bool mcg,
+    bool mul1
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const BitsK bk = bits_from_K(K_);
+    const int K = bk.bits;
+    TORCH_CHECK((mul1 != mcg) && (!bk.half || mul1),
+                "reconstruct_int8_batch: requires mul1 or mcg codebook (half-integer bitrates require mul1)");
+    TORCH_CHECK_DTYPE(unpacked, kChar);
+    TORCH_CHECK_DTYPE(packed_ptrs, kLong);
+    TORCH_CHECK_DIM(unpacked, 3);
+    TORCH_CHECK_DIM(packed_ptrs, 1);
+    TORCH_CHECK(unpacked.is_contiguous() && packed_ptrs.is_contiguous(),
+                "reconstruct_int8_batch: unpacked [B, N, K] and packed_ptrs [B] must be contiguous");
+    TORCH_CHECK(packed_ptrs.device() == unpacked.device(),
+                "reconstruct_int8_batch: packed_ptrs must be on unpacked's device");
+
+    int B = (int) unpacked.size(0);
+    int size_n = (int) unpacked.size(1);
+    int size_k = (int) unpacked.size(2);
+    TORCH_CHECK(packed_ptrs.size(0) >= B, "reconstruct_int8_batch: packed_ptrs too short");
+    TORCH_CHECK(B <= 65535, "reconstruct_int8_batch: batch exceeds grid z limit");
+    TORCH_CHECK(size_k % 128 == 0, "reconstruct_int8_batch: K must be divisible by 128");
+    TORCH_CHECK(size_n % 32 == 0, "reconstruct_int8_batch: N must be divisible by 32");
+
+    const float w_scale = mcg ? RECON_INT8_SCALE_MCG : RECON_INT8_SCALE_MUL1;
+    if (unpacked.numel() == 0)
+        return w_scale;
+
+    int packed_blocks_n = size_n / 16;
+    dim3 blockDim(256);
+    dim3 gridDim(size_n / 32, size_k / 128, B);
+
+    int cbi = bk.half ? (8 + K - 1) : (mcg ? (11 + K - 1) : (K - 1));
+    TORCH_CHECK(cbi >= 0 && cbi < (int) reconstruct_int8_batch_kernel_instances.size(),
+                "kernel index out of range: ", cbi);
+
+    auto fn = reconstruct_int8_batch_kernel_instances[cbi];
+    fn<<<gridDim, blockDim, 0, stream>>>
+    (
+        (int8_t*) unpacked.data_ptr(),
+        (const uintptr_t*) packed_ptrs.data_ptr(),
+        packed_blocks_n,
+        size_n,
+        size_k
+    );
+    cuda_check(cudaPeekAtLastError());
+    return w_scale;
+}

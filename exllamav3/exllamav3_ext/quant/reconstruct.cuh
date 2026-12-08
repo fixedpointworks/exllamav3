@@ -64,3 +64,13 @@ float reconstruct_int8_slice
     bool mul1,
     int64_t n_offset
 );
+
+// Batched variant: packed_ptrs [B] int64 -> unpacked [B, N, K] int8. Returns global S_w.
+float reconstruct_int8_batch
+(
+    at::Tensor unpacked,
+    at::Tensor packed_ptrs,
+    float K,
+    bool mcg,
+    bool mul1
+);

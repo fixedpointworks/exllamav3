@@ -2343,6 +2343,7 @@ class MoeCpuHost:
             recon = BatchReconLayer(
                 pd.get("g"), pd["u"], pd["d"], cb, cb, cb,
                 spec["activation"], spec["act_limit"], device, scales,
+                interm_fp32 = bool(spec.get("interm_fp32", False)),
                 act_limit2 = spec["act_limit2"])
             st["recon"][layer_idx] = recon
         return recon

@@ -7,6 +7,8 @@
 #include "hgemm.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/Functions.h>
+#include <cstring>
 #include "util.h"
 #include "util.cuh"
 #include "quant/hadamard_inner.cuh"
@@ -588,5 +590,395 @@ void igemm_recon
     cublasLtMatrixLayoutDestroy(layC);
     cublasLtMatmulDescDestroy(desc);
     cublas_check(r);
+    cuda_check(cudaPeekAtLastError());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Ragged INT8 Tensor-Core GEMM with fused 128-point Hadamard + dequant + per-expert svh epilogue.
+// Uses BM = 64, BN = 128, BK = 64 so medium-sized MoE experts (32..192 rows) waste far less M-tile
+// compute than BM = 128 while fitting 36 KB SMEM (2 CTAs/SM) and a single-pass 64-row epilogue.
+
+namespace igemm_had_rag
+{
+
+using igemm_had::smem_u32;
+using igemm_had::cp_async16_u32;
+using igemm_had::cp_async16_u32_unpred;
+using igemm_had::cp_async_commit;
+using igemm_had::cp_async_wait;
+using igemm_had::ldmatrix_x4_u32;
+using igemm_had::mma_s8;
+
+constexpr int BM = 64, BN = 128, BK = 64;
+constexpr int WARPS_M = 2, WARPS_N = 4, THREADS = WARPS_M * WARPS_N * 32;
+constexpr int WM = BM / WARPS_M, WN = BN / WARPS_N;  // 32, 32
+constexpr int MT = WM / 16, NT = WN / 8;             // 2, 4
+constexpr int STAGES = 3;
+constexpr int GROUP_M = 8;
+constexpr int A_STAGE = BM * BK;                     // 4096 B
+constexpr int B_STAGE = BN * BK;                     // 8192 B
+constexpr int STAGE_STRIDE = A_STAGE + B_STAGE;      // 12288 B
+constexpr int SMEM_BYTES = STAGES * STAGE_STRIDE;    // 36864 B (36 KB)
+constexpr int EP_STRIDE = 132;                       // 64 * 132 * 4 = 33792 B <= 36864 B
+
+static_assert(SMEM_BYTES == 36864, "expected 36 KB shared memory");
+static_assert(BM * EP_STRIDE * (int) sizeof(int32_t) <= SMEM_BYTES, "epilogue staging exceeds SMEM");
+
+template <bool OUT_F32>
+__global__ void __launch_bounds__(THREADS, 2)
+igemm_had_ragged_kernel
+(
+    const int8_t* __restrict__ A,
+    const int8_t* __restrict__ B,
+    void* __restrict__ Y,
+    const float* __restrict__ row_scales,
+    const uintptr_t* __restrict__ svh_ptrs,
+    const int* __restrict__ tiles,
+    const float w_scale_r,
+    const int N,
+    const int K,
+    const int64_t ldy
+)
+{
+    __shared__ __align__(16) int8_t smem[SMEM_BYTES];
+    const uint32_t smem_base = smem_u32(smem);
+
+    const int grid_n = gridDim.x;
+    const int grid_m = gridDim.y;
+    const int bid = blockIdx.y * grid_n + blockIdx.x;
+    const int group_size = GROUP_M * grid_n;
+    const int group = bid / group_size;
+    const int first_m = group * GROUP_M;
+    const int gm_eff = min(GROUP_M, grid_m - first_m);
+    const int in_group = bid - group * group_size;
+    const int mt = first_m + in_group % gm_eff;
+    const int bn = (in_group / gm_eff) * BN;
+
+    const int bm = tiles[4 * mt];
+    const int tile_rows = tiles[4 * mt + 1];
+    const int expert_b = tiles[4 * mt + 2];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 2;
+    const int wn = warp & 3;
+
+    const int r0 = tid >> 2, ch0 = tid & 3;
+    const int r1 = r0 + 64;
+    const int sw0 = ch0 ^ ((r0 >> 1) & 3);
+    const int sw1 = ch0 ^ ((r1 >> 1) & 3);
+    const bool pred0 = r0 < tile_rows;
+
+    const int8_t* gA0 = A + (size_t) (pred0 ? (bm + r0) : 0) * K + ch0 * 16;
+    const int8_t* B_e = B + (size_t) expert_b * N * K;
+    const int8_t* gB0 = B_e + (size_t) (bn + r0) * K + ch0 * 16;
+    const int8_t* gB1 = B_e + (size_t) (bn + r1) * K + ch0 * 16;
+
+    const uint32_t sA_wr0 = smem_base + r0 * BK + sw0 * 16;
+    const uint32_t sB_wr0 = smem_base + A_STAGE + r0 * BK + sw0 * 16;
+    const uint32_t sB_wr1 = smem_base + A_STAGE + r1 * BK + sw1 * 16;
+
+    const int lrow = lane & 15;
+    const int lchunk = lane >> 4;
+    uint32_t sA_rd[MT][2];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+    {
+        int ra = wm * WM + i * 16 + lrow;
+        int sw = (ra >> 1) & 3;
+        sA_rd[i][0] = smem_base + ra * BK + (lchunk ^ sw) * 16;
+        sA_rd[i][1] = smem_base + ra * BK + ((2 + lchunk) ^ sw) * 16;
+    }
+    uint32_t sB_rd[2][2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j)
+    {
+        int rb = wn * WN + j * 16 + lrow;
+        int sw = (rb >> 1) & 3;
+        sB_rd[j][0] = smem_base + A_STAGE + rb * BK + (lchunk ^ sw) * 16;
+        sB_rd[j][1] = smem_base + A_STAGE + rb * BK + ((2 + lchunk) ^ sw) * 16;
+    }
+
+    int32_t acc[MT][NT][4];
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0;
+
+    const int KT = K / BK;
+    auto issue_stage = [&](uint32_t st_off)
+    {
+        cp_async16_u32(sA_wr0 + st_off, gA0, pred0);
+        cp_async16_u32_unpred(sB_wr0 + st_off, gB0);
+        cp_async16_u32_unpred(sB_wr1 + st_off, gB1);
+        gA0 += BK; gB0 += BK; gB1 += BK;
+    };
+
+    if (0 < KT) issue_stage(0);
+    cp_async_commit();
+    if (1 < KT) issue_stage(STAGE_STRIDE);
+    cp_async_commit();
+
+    uint32_t af[2][4];
+    uint32_t bf[2][NT][2];
+    auto load_b = [&](int buf, uint32_t st_off, int kk)
+    {
+        uint32_t ra[4], rb[4];
+        ldmatrix_x4_u32(ra, sB_rd[0][kk] + st_off);
+        ldmatrix_x4_u32(rb, sB_rd[1][kk] + st_off);
+        bf[buf][0][0] = ra[0]; bf[buf][0][1] = ra[2];
+        bf[buf][1][0] = ra[1]; bf[buf][1][1] = ra[3];
+        bf[buf][2][0] = rb[0]; bf[buf][2][1] = rb[2];
+        bf[buf][3][0] = rb[1]; bf[buf][3][1] = rb[3];
+    };
+
+    uint32_t rd_off = 0;
+    uint32_t wr_off = 2 * STAGE_STRIDE;
+
+    cp_async_wait<1>();
+    __syncthreads();
+
+    for (int kt = 0; kt < KT; ++kt)
+    {
+        load_b(0, rd_off, 0);
+        ldmatrix_x4_u32(af[0], sA_rd[0][0] + rd_off);
+        #pragma unroll
+        for (int i = 0; i < MT; ++i)
+        {
+            if (i + 1 < MT) ldmatrix_x4_u32(af[(i + 1) & 1], sA_rd[i + 1][0] + rd_off);
+            else            load_b(1, rd_off, 1);
+            const int cur = i & 1;
+            #pragma unroll
+            for (int j = 0; j < NT; ++j)
+                mma_s8(acc[i][j], af[cur], bf[0][j]);
+        }
+
+        if (kt + 2 < KT) issue_stage(wr_off);
+        cp_async_commit();
+
+        ldmatrix_x4_u32(af[0], sA_rd[0][1] + rd_off);
+        #pragma unroll
+        for (int i = 0; i < MT; ++i)
+        {
+            if (i + 1 < MT) ldmatrix_x4_u32(af[(i + 1) & 1], sA_rd[i + 1][1] + rd_off);
+            const int cur = i & 1;
+            #pragma unroll
+            for (int j = 0; j < NT; ++j)
+                mma_s8(acc[i][j], af[cur], bf[1][j]);
+        }
+
+        rd_off = (rd_off == 2 * STAGE_STRIDE) ? 0 : (rd_off + STAGE_STRIDE);
+        wr_off = (wr_off == 2 * STAGE_STRIDE) ? 0 : (wr_off + STAGE_STRIDE);
+
+        if (kt + 1 < KT)
+        {
+            cp_async_wait<1>();
+            __syncthreads();
+        }
+    }
+
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const half* svh_e = (const half*) svh_ptrs[expert_b];
+    half4 svh_reg = ((const half4*) (svh_e + bn))[lane];
+
+    int32_t* s_ep = reinterpret_cast<int32_t*>(smem);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    // Single pass for all 64 rows: ep_r matches row index 0..63 directly
+    #pragma unroll
+    for (int i = 0; i < MT; ++i)
+    {
+        #pragma unroll
+        for (int j = 0; j < NT; ++j)
+        {
+            int col = wn * WN + j * 8 + t * 2;
+            int ep_r0 = wm * WM + i * 16 + g;
+            int ep_r1 = ep_r0 + 8;
+            *reinterpret_cast<int2*>(s_ep + ep_r0 * EP_STRIDE + col) = make_int2(acc[i][j][0], acc[i][j][1]);
+            *reinterpret_cast<int2*>(s_ep + ep_r1 * EP_STRIDE + col) = make_int2(acc[i][j][2], acc[i][j][3]);
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int rr = 0; rr < 8; ++rr)
+    {
+        int r = warp + rr * 8;
+        if (r >= tile_rows) continue;
+        int grow = bm + r;
+
+        int4 vi = ((const int4*) (s_ep + r * EP_STRIDE))[lane];
+        float v0 = (float) vi.x;
+        float v1 = (float) vi.y;
+        float v2 = (float) vi.z;
+        float v3 = (float) vi.w;
+        float s0 = v0 + v1, d0 = v0 - v1;
+        float s1 = v2 + v3, d1 = v2 - v3;
+        float h0 = s0 + s1, h1 = d0 + d1;
+        float h2 = s0 - s1, h3 = d0 - d1;
+        shuffle_had_f4x32(h0, h1, h2, h3, lane);
+
+        float sc = row_scales[grow] * w_scale_r;
+        h0 *= sc; h1 *= sc; h2 *= sc; h3 *= sc;
+
+        if constexpr (OUT_F32)
+        {
+            h0 *= __half2float(__low2half(svh_reg.x));
+            h1 *= __half2float(__high2half(svh_reg.x));
+            h2 *= __half2float(__low2half(svh_reg.y));
+            h3 *= __half2float(__high2half(svh_reg.y));
+            float* dst = reinterpret_cast<float*>(Y) + (size_t) grow * ldy + bn;
+            ((float4*) dst)[lane] = make_float4(h0, h1, h2, h3);
+        }
+        else
+        {
+            half4 out_h;
+            out_h.x = __floats2half2_rn(h0, h1);
+            out_h.y = __floats2half2_rn(h2, h3);
+            out_h.x = __hmul2(out_h.x, svh_reg.x);
+            out_h.y = __hmul2(out_h.y, svh_reg.y);
+            half* dst = reinterpret_cast<half*>(Y) + (size_t) grow * ldy + bn;
+            ((half4*) dst)[lane] = out_h;
+        }
+    }
+}
+
+static bool g_carveout_set[MAX_DEVICES] = {};
+static std::mutex g_carveout_mu;
+static void ensure_carveout(int device)
+{
+    if (device < 0 || device >= MAX_DEVICES || g_carveout_set[device]) return;
+    std::lock_guard<std::mutex> lk(g_carveout_mu);
+    if (g_carveout_set[device]) return;
+    cudaFuncSetAttribute((const void*) igemm_had_ragged_kernel<false>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute((const void*) igemm_had_ragged_kernel<true>,
+                         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    g_carveout_set[device] = true;
+}
+
+}  // namespace igemm_had_rag
+
+void igemm_had_ragged
+(
+    at::Tensor a,
+    at::Tensor b,
+    at::Tensor y,
+    at::Tensor row_scales,
+    at::Tensor svh_ptrs,
+    float w_scale,
+    const std::vector<int64_t>& counts,
+    const c10::optional<at::Tensor>& tiles_opt
+)
+{
+    TORCH_CHECK(a.is_cuda() && b.is_cuda() && y.is_cuda() && row_scales.is_cuda() && svh_ptrs.is_cuda() &&
+                a.device() == b.device() && a.device() == y.device() &&
+                a.device() == row_scales.device() && a.device() == svh_ptrs.device(),
+                "igemm_had_ragged: all tensors must be on the same CUDA device");
+    TORCH_CHECK(at::cuda::getDeviceProperties(a.get_device())->major >= 8,
+                "igemm_had_ragged: requires CUDA compute capability >= 8.0");
+    const at::cuda::OptionalCUDAGuard device_guard(a.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(a, kChar);
+    TORCH_CHECK_DTYPE(b, kChar);
+    TORCH_CHECK_DTYPE(row_scales, kFloat);
+    TORCH_CHECK_DTYPE(svh_ptrs, kLong);
+    const bool out_f32 = y.dtype() == at::kFloat;
+    TORCH_CHECK(out_f32 || y.dtype() == at::kHalf, "igemm_had_ragged: y must be float16 or float32");
+    TORCH_CHECK_DIM(a, 2);
+    TORCH_CHECK_DIM(b, 3);
+    TORCH_CHECK_DIM(y, 2);
+    TORCH_CHECK_DIM(svh_ptrs, 1);
+    TORCH_CHECK(a.is_contiguous() && b.is_contiguous() && row_scales.is_contiguous() && svh_ptrs.is_contiguous(),
+                "igemm_had_ragged: a, b, row_scales, and svh_ptrs must be contiguous");
+    TORCH_CHECK(y.stride(1) == 1, "igemm_had_ragged: y must have contiguous columns");
+
+    const int64_t R = a.size(0);
+    const int64_t K = a.size(1);
+    const int64_t B = b.size(0);
+    const int64_t N = b.size(1);
+    const int64_t ldy = y.stride(0);
+    const size_t y_vec_align = out_f32 ? 16 : 8;
+    TORCH_CHECK((((uintptr_t) a.data_ptr() & 15) == 0) && (((uintptr_t) b.data_ptr() & 15) == 0) &&
+                (((uintptr_t) y.data_ptr() & (y_vec_align - 1)) == 0) &&
+                (((ldy * (int64_t) y.element_size()) & (int64_t) (y_vec_align - 1)) == 0),
+                "igemm_had_ragged: a/b (16B) and y rows (float4/half4) must be vector-aligned");
+    TORCH_CHECK(b.size(2) == K && y.size(0) == R && y.size(1) == N,
+                "igemm_had_ragged: shape mismatch (a [R,K], b [B,N,K], y [R,N])");
+    TORCH_CHECK(row_scales.numel() == R && svh_ptrs.size(0) >= B,
+                "igemm_had_ragged: row_scales or svh_ptrs size mismatch");
+    TORCH_CHECK((int64_t) counts.size() == B, "igemm_had_ragged: counts length must equal B");
+    TORCH_CHECK(ldy >= N, "igemm_had_ragged: invalid y row stride");
+    TORCH_CHECK(K % 64 == 0 && N % 128 == 0, "igemm_had_ragged: requires K % 64 == 0 and N % 128 == 0");
+
+    int64_t total = 0;
+    for (int64_t n : counts)
+    {
+        TORCH_CHECK(n >= 0, "igemm_had_ragged: negative row count");
+        total += n;
+    }
+    TORCH_CHECK(total == R, "igemm_had_ragged: counts must sum to a.size(0)");
+    if (!total || !N) return;
+    if (!K)
+    {
+        const size_t es = y.element_size();
+        cuda_check(cudaMemset2DAsync(y.data_ptr(), ldy * es, 0, N * es, R, stream));
+        return;
+    }
+
+    at::Tensor tiles;
+    int64_t num_tiles = 0;
+    if (tiles_opt.has_value())
+    {
+        tiles = tiles_opt.value();
+        TORCH_CHECK(tiles.is_cuda() && tiles.device() == a.device() && tiles.dtype() == at::kInt &&
+                    tiles.dim() == 2 && tiles.size(1) == 4 && tiles.is_contiguous(),
+                    "igemm_had_ragged: tiles must be contiguous int32 [num_tiles, 4] on device");
+        num_tiles = tiles.size(0);
+    }
+    else
+    {
+        for (int64_t n : counts) num_tiles += (n + igemm_had_rag::BM - 1) / igemm_had_rag::BM;
+        std::vector<int> table;
+        table.reserve((size_t) num_tiles * 4);
+        int64_t row = 0;
+        for (size_t e = 0; e < counts.size(); ++e)
+        {
+            for (int64_t r = 0; r < counts[e]; r += igemm_had_rag::BM)
+            {
+                table.push_back((int) (row + r));
+                table.push_back((int) std::min<int64_t>(igemm_had_rag::BM, counts[e] - r));
+                table.push_back((int) e);
+                table.push_back(0);
+            }
+            row += counts[e];
+        }
+        at::Tensor tiles_host = at::empty({num_tiles, 4}, at::TensorOptions().dtype(at::kInt));
+        std::memcpy(tiles_host.data_ptr(), table.data(), table.size() * sizeof(int));
+        tiles = tiles_host.to(a.device(), at::kInt, true);
+    }
+    TORCH_CHECK(num_tiles > 0 && num_tiles <= 65535, "igemm_had_ragged: num_tiles out of grid y bounds");
+
+    igemm_had_rag::ensure_carveout(a.get_device());
+    const float w_scale_r = w_scale * 0.088388347648f;
+    dim3 block(igemm_had_rag::THREADS);
+    dim3 grid((unsigned) (N / igemm_had_rag::BN), (unsigned) num_tiles);
+
+    if (out_f32)
+        igemm_had_rag::igemm_had_ragged_kernel<true><<<grid, block, 0, stream>>>(
+            (const int8_t*) a.data_ptr(), (const int8_t*) b.data_ptr(), y.data_ptr(),
+            (const float*) row_scales.data_ptr(), (const uintptr_t*) svh_ptrs.data_ptr(),
+            (const int*) tiles.data_ptr(), w_scale_r, (int) N, (int) K, ldy);
+    else
+        igemm_had_rag::igemm_had_ragged_kernel<false><<<grid, block, 0, stream>>>(
+            (const int8_t*) a.data_ptr(), (const int8_t*) b.data_ptr(), y.data_ptr(),
+            (const float*) row_scales.data_ptr(), (const uintptr_t*) svh_ptrs.data_ptr(),
+            (const int*) tiles.data_ptr(), w_scale_r, (int) N, (int) K, ldy);
     cuda_check(cudaPeekAtLastError());
 }
