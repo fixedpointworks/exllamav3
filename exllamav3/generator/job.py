@@ -6,12 +6,12 @@ if TYPE_CHECKING:
 from ..constants import PAGE_SIZE
 import numpy as np
 from .pagetable import Sequence, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
-from .filter import Filter
+from .filter import Filter, LLGuidanceFilter
 import random
 import time
 from ..ext import exllamav3_ext as ext
 from .loop_detect import LoopDetector
-from .sampler import Sampler, DefaultSampler
+from .sampler import Sampler, DefaultSampler, CustomSampler, ArgmaxSampler, SS_LogitBias, SS_BanTokens
 from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
@@ -295,6 +295,8 @@ class Job:
         self.pinned_logit_bitmask = None
         self.device_logit_mask = None
         self.logits_device = None
+        self._prefill_forced_prefix: list[int] = []
+        self._nan_checked = False
 
         # Embeddings
         self.embeddings = embeddings or []
@@ -753,7 +755,7 @@ class Job:
         # Fail fast on NaN/Inf logits: sampling them yields a fixed garbage token (argmax over
         # NaN is id 0) that can loop, which hides the fault. Checked on the job's first sampled
         # token only, which costs one sync per job
-        if self.new_tokens < 1:
+        if not self._nan_checked:
             if not bool(torch.isfinite(logits).all()):
                 n_bad = int((~torch.isfinite(logits)).sum())
                 raise NonFiniteLogits(
@@ -762,6 +764,7 @@ class Job:
                     f"This is a kernel bug, not bad sampling settings. A/B the fused decode paths to "
                     f"bisect: EXL3_BC_MLA=0, EXL3_BC_GDN=0, EXL3_BC_ATTN=0, EXL3_BC_DSA=0, EXL3_GRAPHS=0."
                 )
+            self._nan_checked = True
 
         # A pending forced token (constrain_output_now) replaces the sampler's choice; everything
         # downstream treats it as a regular sample. Token healing (new_tokens == -1) resolves first
@@ -1020,6 +1023,33 @@ class Job:
         # End on filter completed
         if filter_eos_condition:
             return emit(results, emit_eos = True, emit_held = True, eos_reason = "end_filter")
+
+        # Fast-forward a deterministic grammar suffix that terminates the output without another forward pass.
+        if (
+            self.generator.structured_prefill_chunk_size is not None
+            and self.new_tokens > 0
+            and not self.filters_suspended
+            and len(self.filters) == 1
+            and isinstance(self.filters[0], LLGuidanceFilter)
+            and self.filters[0].eos_after_completed
+            and self._sampler_allows_fast_forward()
+            and not self.return_probs
+            and self.return_top_tokens == 0
+            and not self.return_logits
+            and not self.banned_strings
+            and not self.stop_strings
+        ):
+            rem = self.max_new_tokens - self.new_tokens
+            ff_tail = self.filters[0].forced_completion(min(32, rem), self.stop_tokens)
+            if ff_tail:
+                tail_t = torch.tensor([ff_tail], dtype = torch.long)
+                for t in ff_tail:
+                    self.held_text += id_to_piece[t]
+                self.held_tokens.append(tail_t)
+                self.sequences[0].sequence_ids.append(tail_t)
+                self.new_tokens += len(ff_tail)
+                eos_reason = "max_new_tokens" if self.new_tokens >= self.max_new_tokens else "end_filter"
+                return emit(results, emit_eos = True, emit_held = True, eos_reason = eos_reason)
 
         # Hold text while it contains an incomplete character
         if "�" in self.held_text:
@@ -1359,11 +1389,44 @@ class Job:
         # Compatibility checks
         self._check_banned_strings(self.banned_strings)
 
-        # Hash full pages of input IDs
+        # Prefill-time grammar fast-forward: append a deterministic initial JSON prefix onto sequence_ids
+        # so the prompt forward ingests it in one pass instead of burning decode steps. seq.input_ids stays
+        # untouched so prompt_tokens reporting remains exact.
+        self._prefill_forced_prefix = []
+        if (
+            not rq
+            and generator.structured_prefill_chunk_size is not None
+            and len(self.sequences) == 1
+            and self.prefix_token is None
+            and not self.filters_suspended
+            and len(self.filters) == 1
+            and isinstance(self.filters[0], LLGuidanceFilter)
+            and self.filters[0].trigger_token is None
+            and self._sampler_allows_fast_forward()
+            and not self.return_probs
+            and self.return_top_tokens == 0
+            and not self.return_logits
+            and not self.banned_strings
+            and not self.stop_strings
+            and self.max_new_tokens > 1
+        ):
+            seq0 = self.sequences[0]
+            rq_limit = self.max_rq_tokens - max(self.rq_margin, 0) - 1
+            cap = min(64, self.max_new_tokens - 1, rq_limit,
+                      generator.max_total_tokens - len(seq0.sequence_ids) - 1 - generator.max_draft_tokens)
+            if cap > 0:
+                ff = self.filters[0].forced_nonterminal_prefix(cap, self.stop_tokens)
+                if ff:
+                    self._prefill_forced_prefix = ff
+                    seq0.sequence_ids.append(torch.tensor([ff], dtype = torch.long))
+
+        # Hash full pages of input IDs. Deduct any prefill-injected prefix from the physical KV
+        # reservation only (already counted in sequence_ids) while keeping logical generation limits intact.
+        reserve_tokens = max(1, self.max_rq_tokens + self.rq_headroom - len(self._prefill_forced_prefix))
         all_unique_hashes = set()
         all_unique_pages = 0
         for seq in self.sequences:
-            unique_hashes, unique_pages = seq.prepare(self.prefix_token is not None, self.max_rq_tokens + self.rq_headroom)
+            unique_hashes, unique_pages = seq.prepare(self.prefix_token is not None, reserve_tokens)
             if self.generator.mtp_draft:
                 seq.max_cached_pages = max(0, (len(seq.sequence_ids) - 2) // PAGE_SIZE)
                 cached_hashes = seq.page_hashes[:seq.max_cached_pages]
@@ -1542,9 +1605,16 @@ class Job:
                     self.cached_tokens += best_match
                     progress += best_match
 
-            # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint
+            # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint.
+            # Skip this split for multimodal structured jobs: their tail page lies after unique image embeddings and
+            # is never reused across requests, while splitting doubles full-model prefill passes and adds a D2H copy.
             recurrent_last_page = False
-            if self.generator.recurrent_cache is not None:
+            skip_last_page = (
+                bool(self.embeddings)
+                and chunk_size is not None
+                and chunk_size == self.generator.structured_prefill_chunk_size
+            )
+            if self.generator.recurrent_cache is not None and not skip_last_page:
                 seqlen = len(seq.sequence_ids) - 1
                 last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
                 if prefill_start < last_page_b <= prefill_end:
@@ -1719,6 +1789,144 @@ class Job:
             results.append(r)
 
 
+    def _sampler_allows_fast_forward(self) -> bool:
+        """Fast-forward skips per-token sampling, so disable when logit bias or seeded stochastic RNG applies."""
+        if not isinstance(self.sampler, CustomSampler):
+            return False
+        if self.seed is not None and not isinstance(self.sampler, ArgmaxSampler):
+            return False
+        return not any(
+            (isinstance(st, SS_LogitBias) and bool(st.bias.logit_bias))
+            or isinstance(st, SS_BanTokens)
+            for st in self.sampler.steps
+        )
+
+    def plan_prefill_chunk(self, chunk_size: int | None) -> tuple[int, int, bool] | None:
+        """
+        Skip cached full pages and return (prefill_start, prefill_end, recurrent_last_page) for the
+        next uncached prefill window of a single-sequence structured job, or None if nothing remains.
+        Does not stamp time_first_prefill so deferred jobs keep accurate prefill timing.
+        """
+        seq = self.sequences[0]
+        if seq.prefill_complete:
+            return None
+
+        cp_pos = self.recurrent_state.position if self.recurrent_state is not None else -1
+        prefill_start = seq.kv_position
+        window = self.generator.max_chunk_size
+        if chunk_size is not None and chunk_size == self.generator.structured_prefill_chunk_size:
+            window = max(window, chunk_size)
+        prefill_end = seq.kv_position + window
+        prefill_end = (prefill_end // PAGE_SIZE) * PAGE_SIZE
+        prefill_end = min(prefill_end, len(seq.sequence_ids) - 1)
+
+        p0 = prefill_start // PAGE_SIZE
+        p1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
+        for local_idx in range(p0, p1):
+            if 0 <= cp_pos <= seq.kv_position:
+                break
+            page = seq.allocated_pages[local_idx]
+            if page.kv_position == PAGE_SIZE:
+                prefill_start = (local_idx + 1) * PAGE_SIZE
+                seq.kv_position = prefill_start
+                self.cached_pages += 1
+                page.can_revert = False
+            else:
+                break
+
+        p0 = prefill_start // PAGE_SIZE
+        for local_idx in range(p0, p1):
+            if 0 <= cp_pos <= seq.kv_position:
+                break
+            page = seq.allocated_pages[local_idx]
+            if page.kv_position == PAGE_SIZE:
+                prefill_end = local_idx * PAGE_SIZE
+                break
+
+        if chunk_size is not None:
+            cap_end = (prefill_start + chunk_size) // PAGE_SIZE * PAGE_SIZE if prefill_start % PAGE_SIZE == 0 else prefill_start + chunk_size
+            prefill_end = min(prefill_end, cap_end)
+
+        if prefill_end <= prefill_start:
+            return None
+
+        recurrent_last_page = False
+        skip_last_page = (
+            bool(self.embeddings)
+            and chunk_size is not None
+            and chunk_size == self.generator.structured_prefill_chunk_size
+        )
+        if self.generator.recurrent_cache is not None and not skip_last_page:
+            seqlen = len(seq.sequence_ids) - 1
+            last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
+            if prefill_start < last_page_b <= prefill_end:
+                prefill_end = last_page_b
+                recurrent_last_page = True
+
+        if prefill_end <= prefill_start:
+            return None
+
+        if self.alt_rope_freqs is not None and prefill_end > self.alt_rope_freqs.shape[-2]:
+            ids = seq.sequence_ids.torch()
+            self.alt_rope_freqs, _ = self.generator.model.g_rope.get_mrope_freqs(
+                ids, self.embeddings, ids.shape[-1]
+            )
+
+        return prefill_start, prefill_end, recurrent_last_page
+
+
+    def finish_prefill_chunk(self, prefill_start: int, prefill_end: int, recurrent_last_page: bool, results: list):
+        """
+        Apply page-table bookkeeping, completion flags, recurrent checkpointing, and progress event
+        after a forward pass covering [prefill_start, prefill_end) of a single-sequence job.
+        """
+        seq = self.sequences[0]
+        p0 = prefill_start // PAGE_SIZE
+        p1 = prefill_end // PAGE_SIZE
+
+        seq.kv_position = prefill_end
+
+        p2 = min(p1 + 1, len(seq.allocated_pages))
+        for local_idx in range(p0, p2):
+            page = seq.allocated_pages[local_idx]
+            page.kv_position = min(max(prefill_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
+            if local_idx == 0:
+                page.prev_hash = None
+            else:
+                page.prev_hash = seq.allocated_pages[local_idx - 1].phash
+            pf_a = max(local_idx * PAGE_SIZE, prefill_start)
+            pf_b = min(local_idx * PAGE_SIZE + PAGE_SIZE, prefill_end)
+            pfp_a = pf_a - local_idx * PAGE_SIZE
+            pfp_b = pf_b - local_idx * PAGE_SIZE
+            if pfp_b > pfp_a:
+                page.sequence[:, pfp_a:pfp_b].copy_(seq.sequence_ids.torch_slice(pf_a, pf_b))
+            page.can_revert = False
+
+        for local_idx in range(p0, p2):
+            page = seq.allocated_pages[local_idx]
+            if page.kv_position == PAGE_SIZE and local_idx < len(seq.page_hashes) \
+                    and page.phash != seq.page_hashes[local_idx]:
+                self.hash_completed_page(seq, local_idx)
+
+        if seq.kv_position >= len(seq.sequence_ids) - 1:
+            seq.prefill_complete = True
+
+        if recurrent_last_page:
+            self.maybe_stash_recurrent(self.generator.recurrent_cache, PAGE_SIZE)
+
+        r = {
+            "job": self,
+            "stage": "prefill",
+            "eos": False,
+            "curr_progress": seq.kv_position,
+            "max_progress": len(seq.sequence_ids) - 1,
+            "serial": self.serial_number,
+        }
+        if self.identifier is not None:
+            r.update({"identifier": self.identifier})
+        results.append(r)
+
+
     def update_draft_from_prefill(
         self, seq, prefill_ids: torch.Tensor, prefill_start: int, prefill_end: int, params: dict
     ):
@@ -1859,6 +2067,14 @@ class Job:
                 f.attach(self)
                 f.reset()
                 f.is_active = f.trigger_token is None and not self.filters_suspended
+            if self._prefill_forced_prefix:
+                f = self.filters[0]
+                id_to_piece = self.generator.tokenizer.get_id_to_piece_list(self.decode_special_tokens)
+                for tid in self._prefill_forced_prefix:
+                    f.accept_token(tid)
+                    self.held_text += id_to_piece[tid]
+                self.held_tokens.append(torch.tensor([self._prefill_forced_prefix], dtype = torch.long))
+                self.new_tokens += len(self._prefill_forced_prefix)
 
 
     def is_checkpoint_boundary(self, override_interval = None):

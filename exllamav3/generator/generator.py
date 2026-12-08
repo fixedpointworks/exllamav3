@@ -826,8 +826,11 @@ class Generator:
         deferred = []
         structured = (
             self.structured_prefill_chunk_size is not None
-            and self.pipeline is None and self.mtp_draft and not self.draft_recurrent
-            and not self.draft_model.caps.get("block_draft")
+            and self.pipeline is None
+            and (
+                self.draft_model is None
+                or (self.mtp_draft and not self.draft_recurrent and not self.draft_model.caps.get("block_draft"))
+            )
             and not self.model.caps.get("atomic_mm_prefill") and not self.model.caps.get("mm_exact_chunks")
             and all(
                 len(job.filters) == 1 and isinstance(job.filters[0], LLGuidanceFilter)
@@ -837,33 +840,54 @@ class Generator:
         )
         if structured and prefilling:
             chunk_size = self.structured_prefill_chunk_size
-            if len(prefilling) < len(self.active_jobs):
-                deferred = prefilling[1:]
-        elif prefilling and len(prefilling) < len(self.active_jobs) and \
-                (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
-            if self.shared_chunk_size < self.max_chunk_size:
-                chunk_size = self.shared_chunk_size
-            if self.prefill_cooldown_left > 0:
-                self.prefill_cooldown_left -= 1
-                deferred = prefilling
+            if (
+                not self.dflash_draft
+                and all(hasattr(j, "plan_prefill_chunk") for j in prefilling)
+            ):
+                now = time.time()
+                for job in self.active_jobs:
+                    if job.is_prefill_done() and job.time_first_prefill is None:
+                        job.time_first_prefill = now
+                self._iterate_structured_prefill(
+                    prefilling, results, chunk_size,
+                    has_generating = len(prefilling) < len(self.active_jobs),
+                )
             else:
-                self.prefill_cooldown_left = self.prefill_cooldown
-                selected = prefilling[self.prefill_rotation % len(prefilling)]
-                self.prefill_rotation += 1
-                deferred = [job for job in prefilling if job is not selected]
-        else:
-            self.prefill_cooldown_left = 0
-        for job in list(self.active_jobs):
-            if any(job is d for d in deferred):
-                continue
-            try:
-                job.prefill(results, chunk_size)
-                if structured and not job.is_prefill_done():
-                    seq = job.sequences[0]
-                    if 0 < len(seq.sequence_ids) - 1 - seq.kv_position < PAGE_SIZE:
+                if len(prefilling) < len(self.active_jobs):
+                    deferred = prefilling[1:]
+                for job in list(self.active_jobs):
+                    if any(job is d for d in deferred):
+                        continue
+                    try:
                         job.prefill(results, chunk_size)
-            except Exception as e:
-                self.reap_failed_job(job, e, results)
+                        if not job.is_prefill_done():
+                            seq = job.sequences[0]
+                            if 0 < len(seq.sequence_ids) - 1 - seq.kv_position < PAGE_SIZE:
+                                job.prefill(results, chunk_size)
+                    except Exception as e:
+                        self.reap_failed_job(job, e, results)
+        else:
+            if prefilling and len(prefilling) < len(self.active_jobs) and \
+                    (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
+                if self.shared_chunk_size < self.max_chunk_size:
+                    chunk_size = self.shared_chunk_size
+                if self.prefill_cooldown_left > 0:
+                    self.prefill_cooldown_left -= 1
+                    deferred = prefilling
+                else:
+                    self.prefill_cooldown_left = self.prefill_cooldown
+                    selected = prefilling[self.prefill_rotation % len(prefilling)]
+                    self.prefill_rotation += 1
+                    deferred = [job for job in prefilling if job is not selected]
+            else:
+                self.prefill_cooldown_left = 0
+            for job in list(self.active_jobs):
+                if any(job is d for d in deferred):
+                    continue
+                try:
+                    job.prefill(results, chunk_size)
+                except Exception as e:
+                    self.reap_failed_job(job, e, results)
 
         # Recurrent checkpoints
         if self.recurrent_cache is not None:
@@ -1844,6 +1868,197 @@ class Generator:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
+    def _run_prefill_batch(self, batch_items: list[tuple], results: list):
+        """
+        Execute one batched prefill forward pass (bsz >= 2, shared seqlen) for single-sequence
+        structured jobs sharing the same RoPE mode, then update draft state and page bookkeeping.
+        """
+        bsz = len(batch_items)
+        now = time.time()
+        for job, _, _, _ in batch_items:
+            if job.time_first_prefill is None:
+                job.time_first_prefill = now
+        seqs = [job.sequences[0] for job, _, _, _ in batch_items]
+        starts = [start for _, start, _, _ in batch_items]
+        batch_ids = torch.cat(
+            [seq.sequence_ids.torch_slice(start, end) for (_, start, end, _), seq in zip(batch_items, seqs)],
+            dim = 0,
+        )
+
+        max_pages = max(seq.block_index_tensor.shape[1] for seq in seqs)
+        block_table = torch.zeros((bsz, max_pages), dtype = torch.int32)
+        for i, seq in enumerate(seqs):
+            n = seq.block_index_tensor.shape[1]
+            block_table[i, :n].copy_(seq.block_index_tensor[0])
+
+        cache_seqlens = torch.tensor(starts, dtype = torch.int32)
+
+        first_rs = batch_items[0][0].recurrent_state
+        rec_states = (
+            [job.recurrent_state.target for job, _, _, _ in batch_items]
+            if first_rs is not None and first_rs.target is not None
+            else None
+        )
+
+        indexed_embeddings = [
+            e for job, _, _, _ in batch_items if job.embeddings for e in job.embeddings
+        ] or None
+
+        if batch_items[0][0].alt_rope_freqs is not None:
+            max_end = max(end for _, _, end, _ in batch_items)
+            d = batch_items[0][0].alt_rope_freqs.shape[-1]
+            inv_freq = torch.zeros((bsz, max_end, d), dtype = batch_items[0][0].alt_rope_freqs.dtype)
+            for i, (job, start, end, _) in enumerate(batch_items):
+                freqs = job.alt_rope_freqs[0] if job.alt_rope_freqs.dim() == 3 else job.alt_rope_freqs
+                inv_freq[i, start:end].copy_(freqs[start:end])
+        else:
+            inv_freq = None
+
+        params = {
+            "attn_mode": "flash_attn",
+            "block_table": block_table,
+            "cache": self.cache,
+            "cache_seqlens": cache_seqlens,
+            "recurrent_states": rec_states,
+            "indexed_embeddings": indexed_embeddings,
+            "inv_freq": inv_freq,
+        }
+        if self.prev_ids:
+            params["prev_ids"] = prev_ids(seqs, starts, self.prev_ids)
+
+        dm = self.draft_model
+        if dm:
+            params.update(dm.draft_verifier_params)
+        reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
+        to_output = reads_norm or (self.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache")))
+        if to_output:
+            params["last_tokens_only"] = 1
+
+        if to_output:
+            self.model.forward(input_ids = batch_ids, params = params)
+        else:
+            self.model.prefill(input_ids = batch_ids, params = params)
+
+        if dm:
+            if self.mtp_draft:
+                target_hidden = params.get("export_states")[-1]
+                aux_states = params["export_states"][:-1]
+                carries = []
+                for i, ((job, _, _, _), seq) in enumerate(zip(batch_items, seqs)):
+                    job.mtp_last_aux = [s[i:i+1, -1:].clone() for s in aux_states]
+                    ch = seq.mtp_carry_hidden
+                    if ch is None:
+                        ch = torch.zeros_like(target_hidden[i:i+1, :1, :])
+                    carries.append(ch)
+                    seq.mtp_carry_hidden = target_hidden[i:i+1, -1:, :].clone()
+                    job.mtp_last_hidden = seq.mtp_carry_hidden
+                carry_hidden = torch.cat(carries, dim = 0)
+                shifted_hidden = torch.cat((carry_hidden, target_hidden[:, :-1, :]), dim = 1)
+            else:
+                shifted_hidden = None
+
+            draft_rec = (
+                [job.recurrent_state.draft for job, _, _, _ in batch_items]
+                if first_rs is not None and first_rs.draft is not None
+                else None
+            )
+            dm.prefill(
+                input_ids = batch_ids,
+                params = {
+                    "target_hidden": shifted_hidden,
+                    "attn_mode": "flash_attn",
+                    "block_table": block_table,
+                    "cache": self.draft_cache,
+                    "cache_seqlens": cache_seqlens,
+                    "indexed_embeddings": indexed_embeddings if self.mtp_draft else None,
+                    "recurrent_states": draft_rec,
+                },
+            )
+
+        for job, start, end, rec_last in batch_items:
+            job.finish_prefill_chunk(start, end, rec_last, results)
+
+
+    def _iterate_structured_prefill(
+        self,
+        prefilling: list[Job],
+        results: list,
+        chunk_size: int,
+        has_generating: bool,
+    ):
+        """
+        Batch compatible short structured prefill jobs (bsz > 1) up to the configured chunk budget
+        to amortize model weight reads across concurrent requests. When jobs are already generating,
+        runs a single batch per iteration; otherwise drains all waiting jobs.
+        """
+        budget = max(self.max_chunk_size, chunk_size)
+        remaining = list(prefilling)
+
+        while remaining:
+            plans = []
+            for job in remaining:
+                try:
+                    plan = job.plan_prefill_chunk(chunk_size)
+                except Exception as e:
+                    self.reap_failed_job(job, e, results)
+                    continue
+                if plan is not None:
+                    start, end, rec_last = plan
+                    plans.append((job, start, end, rec_last, end - start))
+            if not plans:
+                break
+
+            lead = plans[0]
+            lead_job, lead_s, lead_e, lead_rl, lead_rem = lead
+            lead_mrope = lead_job.alt_rope_freqs is not None
+            lead_rs = lead_job.recurrent_state is not None and lead_job.recurrent_state.target is not None
+
+            # Group jobs with identical remaining chunk length and RoPE mode within the token budget
+            # (zero extra tail passes, pure weight-read amortization).
+            group = [lead]
+            if lead_rem * 2 <= budget and len(plans) >= 2:
+                for cand in plans[1:]:
+                    if len(group) >= self.max_batch_size:
+                        break
+                    c_job, c_s, c_e, c_rl, c_rem = cand
+                    if c_rem != lead_rem:
+                        continue
+                    if (c_job.alt_rope_freqs is not None) != lead_mrope:
+                        continue
+                    if (c_job.recurrent_state is not None and c_job.recurrent_state.target is not None) != lead_rs:
+                        continue
+                    if (len(group) + 1) * lead_rem > budget:
+                        break
+                    group.append(cand)
+
+            if len(group) >= 2:
+                batch_items = [
+                    (j, s, e, rl)
+                    for j, s, e, rl, _ in group
+                ]
+                try:
+                    self._run_prefill_batch(batch_items, results)
+                except Exception as e:
+                    for j, _, _, _ in batch_items:
+                        self.reap_failed_job(j, e, results)
+                done_ids = {id(p[0]) for p in group}
+                if has_generating:
+                    break
+                remaining = [j for j in remaining if id(j) not in done_ids and j in self.active_jobs]
+            else:
+                try:
+                    lead_job.prefill(results, chunk_size)
+                    if not lead_job.is_prefill_done():
+                        seq = lead_job.sequences[0]
+                        if 0 < len(seq.sequence_ids) - 1 - seq.kv_position < PAGE_SIZE:
+                            lead_job.prefill(results, chunk_size)
+                except Exception as e:
+                    self.reap_failed_job(lead_job, e, results)
+                if has_generating:
+                    break
+                remaining = [j for j in remaining if j is not lead_job and j in self.active_jobs]
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
 
         # Get shape of active batch
@@ -2096,26 +2311,33 @@ class Generator:
             if pinned_w is None or pinned_w.shape[0] < batch_size or pinned_w.shape[1] < W:
                 pinned_w = torch.empty((max(batch_size, 32), max(W, 8)), dtype = torch.long, pin_memory = True)
                 self.draft_sample_pinned = pinned_w
+            if not _NO_BATCH_READBACK and any(not getattr(job, "_nan_checked", False) for job in batch_jobs):
+                if bool(torch.isfinite(batch_logits).all()):
+                    for job in batch_jobs:
+                        job._nan_checked = True
             row = 0
             for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a == b: continue
                 r = row
                 row += 1
-                batchable = (
+                can_stage_first = (
                     not _NO_BATCH_READBACK
                     and b - a == 1
                     and job.checkpoint is None
                     and job.forced_ids is None
                     and job.new_tokens >= job.min_new_tokens
-                    and not any(f.is_active or f.trigger_token is not None for f in job.filters)
+                )
+                if not can_stage_first:
+                    continue
+                batchable = (
+                    not any(f.is_active or f.trigger_token is not None for f in job.filters)
                     and not job.sampler.reqs_past_ids
                 )
-                if not batchable:
-                    continue
+                stage_n = W if batchable else 1
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
                 staged = []
-                for i in range(W):
+                for i in range(stage_n):
                     sampled = job.receive_logits(job_logits[:, i:i + 1, :])
                     is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
                     if is_cuda:
@@ -2147,7 +2369,7 @@ class Generator:
                 for i in range(W):
                     positions_used = i + 1
                     token_logits = job_logits[:, i:i + 1, :]
-                    if staged is not None:
+                    if staged is not None and i < len(staged):
                         (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
                     else:
                         next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
@@ -2232,9 +2454,9 @@ class Generator:
                             job.prepare_logit_mask()
                             job.prepare_sampling_past_ids()
 
-                if staged is not None and positions_used < W:
+                if staged is not None and positions_used < len(staged):
                     # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
-                    # W. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
+                    # len(staged). Rewind the job's RNG and replay only the draws that were used, so a seeded stream
                     # continues exactly as it would have on the serial loop
                     job.rng.setstate(rng_state)
                     for _ in range(positions_used):

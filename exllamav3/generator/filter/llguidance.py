@@ -29,6 +29,15 @@ def create_ll_tokenizer(tokenizer: Tokenizer) -> LLTokenizer:
     return LLTokenizer(tokenizer.tokenizer.to_str(), eos_token = eos)
 
 
+@lru_cache(128)
+def _compile_grammar(g_format: str, g_text: str, ll_tokenizer: LLTokenizer):
+    grammar = grammar_from(g_format, g_text)
+    err = LLMatcher.validate_grammar(grammar, ll_tokenizer)
+    if err:
+        raise ValueError(f"Invalid grammar: {err}")
+    return grammar
+
+
 class LLGuidanceFilter(Filter):
 
     def __init__(
@@ -89,10 +98,7 @@ class LLGuidanceFilter(Filter):
             g_text = json.dumps(g_text)
 
         self._ll_tokenizer = create_ll_tokenizer(tokenizer)
-        self._grammar = grammar_from(g_format, g_text)
-        err = LLMatcher.validate_grammar(self._grammar, self._ll_tokenizer)
-        if err:
-            raise ValueError(f"Invalid grammar: {err}")
+        self._grammar = _compile_grammar(g_format, g_text, self._ll_tokenizer)
 
         self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
         self._consume_prefix = consume_prefix
@@ -155,6 +161,57 @@ class LLGuidanceFilter(Filter):
     def forced_prefix(self, limit: int) -> list[int]:
         """Suggested draft IDs. The target sampler must still verify every position."""
         return self._matcher.compute_ff_tokens()[:limit] if self.is_active else []
+
+    def forced_nonterminal_prefix(self, limit: int, stop_tokens: set[int] | None = None) -> list[int]:
+        """
+        Return a deterministic initial forced prefix that stops strictly before grammar completion
+        and contains no stop tokens, leaving the matcher state unchanged.
+        """
+        if limit <= 0:
+            return []
+        ff = self._matcher.compute_ff_tokens()[:limit]
+        if not ff or (stop_tokens and any(t in stop_tokens for t in ff)):
+            return []
+        consumed = 0
+        for tok in ff:
+            if self._matcher.is_stopped():
+                break
+            if self._matcher.consume_token(tok):
+                consumed += 1
+            else:
+                break
+        stopped_or_err = self._matcher.is_stopped() or self._matcher.is_error()
+        if consumed:
+            self._matcher.rollback(consumed)
+            if self._matcher.is_error():
+                self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
+                self._consumed = 0
+                return []
+        if stopped_or_err:
+            return ff[:max(0, consumed - 1)]
+        return ff[:consumed]
+
+    def forced_completion(self, limit: int, stop_tokens: set[int] | None = None) -> list[int]:
+        """Consume a deterministic forced suffix only if it completes the grammar without stop tokens."""
+        if not self.is_active or not self.eos_after_completed or limit <= 0:
+            return []
+        ff = self._matcher.compute_ff_tokens()[:limit]
+        if not ff or (stop_tokens and any(t in stop_tokens for t in ff)):
+            return []
+        consumed = 0
+        for tok in ff:
+            if self._matcher.is_stopped():
+                break
+            if self._matcher.consume_token(tok):
+                consumed += 1
+            else:
+                break
+        if self._matcher.is_stopped() and not self._matcher.is_error():
+            self._consumed += consumed
+            return ff[:consumed]
+        if consumed:
+            self._matcher.rollback(consumed)
+        return []
 
     def is_completed(self) -> bool:
         return self._matcher.is_stopped()
