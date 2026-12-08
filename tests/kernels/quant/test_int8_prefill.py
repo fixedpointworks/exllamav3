@@ -197,17 +197,19 @@ def test_igemm_had_dequant_matches_reference(m, k, n, out_dtype, use_svh):
     assert (y_full[:, 128 + n:] == 0).all()
 
 
-@pytest.mark.parametrize("K,out_dtype,mode,force_slice", [
-    (2.0, torch.half, 1, False),
-    (2.5, torch.half, 1, False),
-    (3.0, torch.half, 1, False),
-    (4.0, torch.half, 1, False),
-    (4.0, torch.float32, 1, False),
-    (4.0, torch.half, 1, True),
-    (4.0, torch.half, 2, True),
-    (5.0, torch.half, 1, False),
+@pytest.mark.parametrize("K,out_dtype,mode,force_slice,use_mcg", [
+    (2.0, torch.half, 1, False, False),
+    (2.5, torch.half, 1, False, False),
+    (3.0, torch.half, 1, False, False),
+    (4.0, torch.half, 1, False, False),
+    (4.0, torch.float32, 1, False, False),
+    (4.0, torch.half, 1, True, False),
+    (4.0, torch.half, 2, True, False),
+    (5.0, torch.half, 1, False, False),
+    (8.0, torch.half, 1, False, False),
+    (8.0, torch.half, 1, False, True),
 ])
-def test_linear_exl3_int8_prefill_e2e(monkeypatch, K, out_dtype, mode, force_slice):
+def test_linear_exl3_int8_prefill_e2e(monkeypatch, K, out_dtype, mode, force_slice, use_mcg):
     torch.manual_seed(2026)
     m, k, n = 192, 1024, 1536
     trellis = _make_trellis(k, n, K)
@@ -221,7 +223,8 @@ def test_linear_exl3_int8_prefill_e2e(monkeypatch, K, out_dtype, mode, force_sli
         suh=suh,
         svh=svh,
         trellis=trellis,
-        mul1=torch.tensor(1, dtype=torch.int32),
+        mcg=torch.tensor(1, dtype=torch.int32) if use_mcg else None,
+        mul1=None if use_mcg else torch.tensor(1, dtype=torch.int32),
         bias=bias,
     )
     x = torch.randn((m, k), dtype=torch.half, device="cuda") * 0.5
@@ -233,6 +236,7 @@ def test_linear_exl3_int8_prefill_e2e(monkeypatch, K, out_dtype, mode, force_sli
     y_fp16 = layer.reconstruct_hgemm(x, out_dtype)
 
     monkeypatch.setattr(exl3_mod, "int8_prefill_mode", mode)
+    assert layer.can_int8_prefill(m, {})
     y_int8 = layer.reconstruct_hgemm(x, out_dtype)
 
     assert y_int8.dtype == out_dtype

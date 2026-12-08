@@ -388,11 +388,12 @@ has its own switch, `EXL3_ROCM_MOE_INT8`.
 - `2`: `cublasLtMatmul` (`int8 × int8 → int32`) followed by a standalone Hadamard dequantization
   kernel (`had_r_128_dequant_int32`), requiring an `int32` scratch buffer; kept for A/B comparison.
 
-### `EXL3_INT8_PREFILL_MAX_K` (default: `5`)
+### `EXL3_INT8_PREFILL_MAX_K` (default: `8`)
 
-Highest EXL3 bitrate `K` (integer or half-integer) eligible for `EXL3_INT8_PREFILL`. Layers with
-`K` above this cap (such as high-bitrate `lm_head` projections at 6–8 bpw) remain on the fp16
-reconstruct path. Set up to `8` to test higher bitrates on the INT8 path.
+Highest EXL3 bitrate `K` (integer or half-integer) eligible for `EXL3_INT8_PREFILL` (both `mul1`
+and integer-rate `mcg` codebooks, as well as the INT8 ragged MoE and single-expert DQ paths).
+Layers with `K` above this cap remain on the fp16 reconstruct path. Lower to `5` to keep 6–8 bpw
+projections (such as high-bitrate attention/GDN or full-sequence `lm_head` layers) on fp16.
 
 ### `EXL3_INT8_SLICE_N` (default: `32768`)
 
