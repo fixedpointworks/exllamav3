@@ -9,7 +9,6 @@ steps, so only the scheduling in iterate() is exercised; Job.is_checkpoint_bound
 from types import SimpleNamespace
 import pytest
 from exllamav3.constants import PAGE_SIZE
-from exllamav3.generator.filter import LLGuidanceFilter
 from exllamav3.generator.generator import Generator
 from exllamav3.generator.job import Job
 from unittest.mock import Mock, patch
@@ -82,27 +81,124 @@ def test_shared_chunk_serves_one_prompt_per_iteration_in_turns():
     assert a.chunks == [512] * 4   # a generating job keeps its bookkeeping call
 
 
-def test_structured_batch_returns_to_shared_prefill_when_an_unfiltered_job_joins():
-    ready, first, second = StubJob("ready", True), StubJob("first", False), StubJob("second", False)
-    g, _ = make_generator([ready, first, second], shared_chunk_size = 512, prefill_cooldown = 4)
-    g.max_chunk_size = 1024
-    g.structured_prefill_chunk_size = 2304
-    g.model = SimpleNamespace(caps = {})
-    g.mtp_draft = True
-    g.draft_recurrent = False
-    g.draft_model = SimpleNamespace(caps = {})
-    g.num_draft_tokens = g.draft_max_rows = 0
-    for job in g.active_jobs:
-        job.filters = [LLGuidanceFilter.__new__(LLGuidanceFilter)]
-        job.sequences = [SimpleNamespace(sequence_ids = range(900), kv_position = 0)]
+class BatchStubJob(StubJob):
+    """Single-sequence stub supporting equal-length prefill batching."""
+
+    def __init__(self, name, generating, length, mrope = False):
+        super().__init__(name, generating)
+        self.sequences = [SimpleNamespace(sequence_ids = range(length + 1), kv_position = length if generating else 0)]
+        self.alt_rope_freqs = object() if mrope else None
+        self.recurrent_state = None
+        self.time_first_prefill = None
+        self.length = length
+
+    def plan_prefill_chunk(self, chunk_size = None):
+        if self.generating:
+            return None
+        start = self.sequences[0].kv_position
+        rem = self.length - start
+        step = rem if chunk_size is None else min(rem, chunk_size)
+        return (start, start + step, False)
+
+    def prefill(self, results, chunk_size = None):
+        if self.generating:
+            return
+        super().prefill(results, chunk_size)
+        step = self.length - self.sequences[0].kv_position
+        if chunk_size is not None:
+            step = min(step, chunk_size)
+        self.sequences[0].kv_position += step
+        if self.sequences[0].kv_position >= self.length:
+            self.generating = True
+
+
+def test_equal_length_prefill_batches_and_interleaves_with_generating_jobs():
+    ready = BatchStubJob("ready", True, 600)
+    a = BatchStubJob("a", False, 600)
+    b = BatchStubJob("b", False, 600)
+    c = BatchStubJob("c", False, 1400)
+    g, counts = make_generator([ready, a, b, c], shared_chunk_size = 2048, prefill_cooldown = 0)
+    g.max_batch_size = 16
+    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    batches = []
+    def fake_run_batch(items, results):
+        batches.append([j.name for j, _, _, _ in items])
+        for j, _, _, _ in items:
+            j.generating = True
+    g._run_prefill_batch = fake_run_batch
+
+    # While a job is generating, run one prefill batch per iteration (a+b coalesced; c waits for next step).
+    run(g, 1)
+    assert batches == [["a", "b"]]
+    assert c.chunks == []
+    assert counts.gen == 1
 
     run(g, 1)
-    assert first.chunks == [2304] and second.chunks == []
-    incoming = StubJob("unfiltered", True)
-    incoming.filters = []
-    g.active_jobs.append(incoming)
-    run(g, 6)
-    assert first.chunks == [2304, 512] and second.chunks == [512]
+    assert c.chunks == [None]
+    assert counts.gen == 2
+
+
+def test_equal_length_prefill_respects_shared_chunk_and_cooldown():
+    ready = BatchStubJob("ready", True, 600)
+    a = BatchStubJob("a", False, 512)
+    b = BatchStubJob("b", False, 512)
+    g, _ = make_generator([ready, a, b], shared_chunk_size = 512, prefill_cooldown = 2)
+    g.max_batch_size = 16
+    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    batches = []
+    g._run_prefill_batch = lambda items, results: batches.append(items)
+
+    # Budget is 512, so two 512-token jobs cannot batch together; only rotated lead runs, then cooldown skips 2 steps.
+    run(g, 3)
+    assert batches == []
+    assert a.chunks == [512] and b.chunks == []
+    run(g, 1)
+    assert b.chunks == [512]
+
+
+def test_equal_length_prefill_never_batches_overlapping_physical_kv_pages():
+    a = BatchStubJob("a", False, 512)
+    b = BatchStubJob("b", False, 512)
+    c = BatchStubJob("c", False, 512)
+    a.sequences[0].allocated_pages = [SimpleNamespace(page_index = 10), SimpleNamespace(page_index = 11)]
+    b.sequences[0].allocated_pages = [SimpleNamespace(page_index = 10), SimpleNamespace(page_index = 12)]
+    c.sequences[0].allocated_pages = [SimpleNamespace(page_index = 20), SimpleNamespace(page_index = 21)]
+
+    g, _ = make_generator([a, b, c], shared_chunk_size = 2048, prefill_cooldown = 0)
+    g.max_batch_size = 16
+    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    batches = []
+    def fake_run_batch(items, results):
+        batches.append([j.name for j, _, _, _ in items])
+        for j, _, _, _ in items:
+            j.generating = True
+    g._run_prefill_batch = fake_run_batch
+
+    run(g, 1)
+    # a and c have disjoint pages so they batch together; b shares page 10 with a and runs separately afterwards.
+    assert batches == [["a", "c"]]
+    assert b.chunks == [None]
+
+
+def test_plan_prefill_chunk_stamps_time_first_prefill_when_fully_cached():
+    seq = SimpleNamespace(
+        prefill_complete = False,
+        kv_position = 0,
+        sequence_ids = range(PAGE_SIZE + 1),
+        allocated_pages = [SimpleNamespace(kv_position = PAGE_SIZE, can_revert = True)],
+    )
+    job = Job.__new__(Job)
+    job.sequences = [seq]
+    job.recurrent_state = None
+    job.generator = SimpleNamespace(max_chunk_size = 2048, recurrent_cache = None)
+    job.cached_pages = 0
+    job.time_first_prefill = None
+    job.embeddings = []
+    job.alt_rope_freqs = None
+
+    assert job.plan_prefill_chunk(None) is None
+    assert seq.prefill_complete is True
+    assert job.time_first_prefill is not None
 
 
 def test_cooldown_spaces_prefill_passes_between_generation_steps():

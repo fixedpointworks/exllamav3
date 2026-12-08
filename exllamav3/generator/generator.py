@@ -44,7 +44,6 @@ class Generator:
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
     # defaults keep iterate() valid on stubbed instances)
     sparse_head = None
-    structured_prefill_chunk_size = None
     _sparse_flag = False
     _decode_hot = False
 
@@ -82,7 +81,6 @@ class Generator:
         hybrid_draft_tokens: int = 0,
         draft_max_rows: int = 0,
         sparse_draft_head: int = 0,
-        structured_prefill_chunk_size: int | None = None,
         **kwargs
     ):
         """
@@ -156,10 +154,6 @@ class Generator:
             Ceiling on the number of decoding rows in a speculative round, counting the verified draft
             positions, i.e. bsz * (1 + draft tokens) (0 disables the ceiling). Draft length is capped when
             possible to keep the batch from exceeding the ceiling.
-
-        :param structured_prefill_chunk_size:
-            Optional prompt chunk for short single-sequence grammar-constrained jobs. Mixed or longer
-            batches use the normal scheduler. Model load buffers must support both chunk sizes.
 
         :param sparse_draft_head:
             Number of vocabulary columns in a dynamic sparse LM head for drafters that borrow the target's
@@ -333,11 +327,6 @@ class Generator:
             prefill_cooldown = 4
         assert prefill_cooldown >= 0, \
             "prefill_cooldown must not be negative"
-        if structured_prefill_chunk_size is not None and (
-            structured_prefill_chunk_size <= 0 or structured_prefill_chunk_size % PAGE_SIZE
-        ):
-            raise ValueError("structured_prefill_chunk_size must be a positive multiple of the page size")
-        self.structured_prefill_chunk_size = structured_prefill_chunk_size
         self.shared_chunk_size = shared_chunk_size
         self.prefill_cooldown = prefill_cooldown
         self.prefill_cooldown_left = 0
@@ -822,65 +811,59 @@ class Generator:
         # generating, or with a full shared chunk and no cooldown, every job runs a full chunk on every
         # iteration
         prefilling = [job for job in self.active_jobs if not job.is_prefill_done()]
+        has_generating = len(prefilling) < len(self.active_jobs)
         chunk_size = None
         deferred = []
-        structured = (
-            self.structured_prefill_chunk_size is not None
+        throttled = (
+            bool(prefilling)
+            and has_generating
+            and (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0)
+        )
+        if throttled:
+            if self.shared_chunk_size < self.max_chunk_size:
+                chunk_size = self.shared_chunk_size
+            if self.prefill_cooldown_left > 0:
+                self.prefill_cooldown_left -= 1
+                deferred = prefilling
+            else:
+                self.prefill_cooldown_left = self.prefill_cooldown
+                selected = prefilling[self.prefill_rotation % len(prefilling)]
+                self.prefill_rotation += 1
+                deferred = [job for job in prefilling if job is not selected]
+        else:
+            self.prefill_cooldown_left = 0
+
+        can_batch_prefill = (
+            bool(prefilling)
+            and not (throttled and len(deferred) == len(prefilling))
+            and all(
+                len(getattr(j, "sequences", ())) == 1 and hasattr(j, "plan_prefill_chunk")
+                for j in prefilling
+            )
             and self.pipeline is None
+            and not self.dflash_draft
             and (
                 self.draft_model is None
                 or (self.mtp_draft and not self.draft_recurrent and not self.draft_model.caps.get("block_draft"))
             )
-            and not self.model.caps.get("atomic_mm_prefill") and not self.model.caps.get("mm_exact_chunks")
-            and all(
-                len(job.filters) == 1 and isinstance(job.filters[0], LLGuidanceFilter)
-                and len(job.sequences) == 1 and len(job.sequences[0].sequence_ids) <= 4096
-                for job in self.active_jobs
-            )
+            and not self.model.caps.get("atomic_mm_prefill")
+            and not self.model.caps.get("mm_exact_chunks")
         )
-        if structured and prefilling:
-            chunk_size = self.structured_prefill_chunk_size
-            if (
-                not self.dflash_draft
-                and all(hasattr(j, "plan_prefill_chunk") for j in prefilling)
-            ):
-                now = time.time()
-                for job in self.active_jobs:
-                    if job.is_prefill_done() and job.time_first_prefill is None:
-                        job.time_first_prefill = now
-                self._iterate_structured_prefill(
-                    prefilling, results, chunk_size,
-                    has_generating = len(prefilling) < len(self.active_jobs),
-                )
-            else:
-                if len(prefilling) < len(self.active_jobs):
-                    deferred = prefilling[1:]
-                for job in list(self.active_jobs):
-                    if any(job is d for d in deferred):
-                        continue
-                    try:
-                        job.prefill(results, chunk_size)
-                        if not job.is_prefill_done():
-                            seq = job.sequences[0]
-                            if 0 < len(seq.sequence_ids) - 1 - seq.kv_position < PAGE_SIZE:
-                                job.prefill(results, chunk_size)
-                    except Exception as e:
-                        self.reap_failed_job(job, e, results)
+        if can_batch_prefill:
+            now = time.time()
+            for job in self.active_jobs:
+                if job.is_prefill_done() and job.time_first_prefill is None:
+                    job.time_first_prefill = now
+            batch_order = prefilling
+            if throttled:
+                lead_idx = (self.prefill_rotation - 1) % len(prefilling)
+                batch_order = prefilling[lead_idx:] + prefilling[:lead_idx]
+            budget = chunk_size if chunk_size is not None else self.max_chunk_size
+            self._iterate_prefill_batches(
+                batch_order, results, chunk_size, budget,
+                one_batch = has_generating,
+            )
         else:
-            if prefilling and len(prefilling) < len(self.active_jobs) and \
-                    (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
-                if self.shared_chunk_size < self.max_chunk_size:
-                    chunk_size = self.shared_chunk_size
-                if self.prefill_cooldown_left > 0:
-                    self.prefill_cooldown_left -= 1
-                    deferred = prefilling
-                else:
-                    self.prefill_cooldown_left = self.prefill_cooldown
-                    selected = prefilling[self.prefill_rotation % len(prefilling)]
-                    self.prefill_rotation += 1
-                    deferred = [job for job in prefilling if job is not selected]
-            else:
-                self.prefill_cooldown_left = 0
             for job in list(self.active_jobs):
                 if any(job is d for d in deferred):
                     continue
@@ -900,10 +883,7 @@ class Generator:
             self.reap_pipeline_failures(results)
 
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
-        if structured:
-            draft_window = self.row_limited(self.num_draft_tokens, 32)
-        else:
-            draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
+        draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
             self._sparse_flag = self.sparse_head.round_flag()
@@ -914,7 +894,7 @@ class Generator:
             elif self.mtp_draft:
                 # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
                 set_moe_cpu_hot(self.model.config, text = True, draft = True)
-                if structured and draft_window > 1:
+                if not self.draft_recurrent and not self.draft_model.caps.get("block_draft") and draft_window > 1:
                     draft_tokens = self.iterate_structured_mtp(results, draft_window)
                 else:
                     draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
@@ -1348,8 +1328,15 @@ class Generator:
 
     def iterate_structured_mtp(self, results: list, window: int):
         jobs = [job for job in self.active_jobs if job.is_prefill_done()]
-        forced = [job.filters[0].forced_prefix(window) if job.new_tokens >= 0 and not job.filters_suspended
-                  else [] for job in jobs]
+        forced = [
+            job.filters[0].forced_prefix(window)
+            if len(job.filters) == 1
+            and isinstance(job.filters[0], LLGuidanceFilter)
+            and job.new_tokens >= 0
+            and not job.filters_suspended
+            else []
+            for job in jobs
+        ]
         # A long forced prefix on one row does not pay for a wide verify on the rest of the batch.
         if not jobs or sum(min(4, len(ids)) for ids in forced) < 1.5 * len(jobs):
             return self.iterate_draftmodel_mtp_gen(results, window)
@@ -1871,7 +1858,7 @@ class Generator:
     def _run_prefill_batch(self, batch_items: list[tuple], results: list):
         """
         Execute one batched prefill forward pass (bsz >= 2, shared seqlen) for single-sequence
-        structured jobs sharing the same RoPE mode, then update draft state and page bookkeeping.
+        jobs sharing the same RoPE mode, then update draft state and page bookkeeping.
         """
         bsz = len(batch_items)
         now = time.time()
@@ -1979,19 +1966,19 @@ class Generator:
             job.finish_prefill_chunk(start, end, rec_last, results)
 
 
-    def _iterate_structured_prefill(
+    def _iterate_prefill_batches(
         self,
         prefilling: list[Job],
         results: list,
-        chunk_size: int,
-        has_generating: bool,
+        chunk_size: int | None,
+        budget: int,
+        one_batch: bool,
     ):
         """
-        Batch compatible short structured prefill jobs (bsz > 1) up to the configured chunk budget
-        to amortize model weight reads across concurrent requests. When jobs are already generating,
-        runs a single batch per iteration; otherwise drains all waiting jobs.
+        Batch compatible single-sequence prefill jobs (bsz > 1) up to `budget` tokens to amortize
+        model weight reads across concurrent requests. When `one_batch` is True (jobs are already
+        generating), runs a single batch per iteration; otherwise drains all waiting jobs.
         """
-        budget = max(self.max_chunk_size, chunk_size)
         remaining = list(prefilling)
 
         while remaining:
@@ -2013,10 +2000,20 @@ class Generator:
             lead_mrope = lead_job.alt_rope_freqs is not None
             lead_rs = lead_job.recurrent_state is not None and lead_job.recurrent_state.target is not None
 
-            # Group jobs with identical remaining chunk length and RoPE mode within the token budget
-            # (zero extra tail passes, pure weight-read amortization).
+            def _write_pages(job, start: int, end: int) -> set[int]:
+                pages = getattr(job.sequences[0], "allocated_pages", None)
+                if not pages or end <= start:
+                    return set()
+                p0 = start // PAGE_SIZE
+                p1 = (end - 1) // PAGE_SIZE + 1
+                return {pages[i].page_index for i in range(p0, min(p1, len(pages)))}
+
+            # Group jobs with identical remaining chunk length, compatible RoPE/recurrent modes, and
+            # disjoint physical KV write pages within the token budget (prevents concurrent GPU writes
+            # to a shared cold prefix page while letting the deferred job reuse it once populated).
             group = [lead]
             if lead_rem * 2 <= budget and len(plans) >= 2:
+                claimed_pages = _write_pages(lead_job, lead_s, lead_e)
                 for cand in plans[1:]:
                     if len(group) >= self.max_batch_size:
                         break
@@ -2029,6 +2026,10 @@ class Generator:
                         continue
                     if (len(group) + 1) * lead_rem > budget:
                         break
+                    cand_pages = _write_pages(c_job, c_s, c_e)
+                    if claimed_pages and (cand_pages & claimed_pages):
+                        continue
+                    claimed_pages |= cand_pages
                     group.append(cand)
 
             if len(group) >= 2:
@@ -2042,19 +2043,20 @@ class Generator:
                     for j, _, _, _ in batch_items:
                         self.reap_failed_job(j, e, results)
                 done_ids = {id(p[0]) for p in group}
-                if has_generating:
+                if one_batch:
                     break
                 remaining = [j for j in remaining if id(j) not in done_ids and j in self.active_jobs]
             else:
                 try:
                     lead_job.prefill(results, chunk_size)
-                    if not lead_job.is_prefill_done():
+                    if lead_rl and chunk_size is None and not lead_job.is_prefill_done():
                         seq = lead_job.sequences[0]
-                        if 0 < len(seq.sequence_ids) - 1 - seq.kv_position < PAGE_SIZE:
+                        tail = len(seq.sequence_ids) - 1 - seq.kv_position
+                        if 0 < tail and lead_rem + tail <= budget:
                             lead_job.prefill(results, chunk_size)
                 except Exception as e:
                     self.reap_failed_job(lead_job, e, results)
-                if has_generating:
+                if one_batch:
                     break
                 remaining = [j for j in remaining if j is not lead_job and j in self.active_jobs]
 

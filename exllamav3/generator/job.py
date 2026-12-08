@@ -1026,9 +1026,9 @@ class Job:
 
         # Fast-forward a deterministic grammar suffix that terminates the output without another forward pass.
         if (
-            self.generator.structured_prefill_chunk_size is not None
-            and self.new_tokens > 0
+            self.new_tokens > 0
             and not self.filters_suspended
+            and not self.stop_on_loop
             and len(self.filters) == 1
             and isinstance(self.filters[0], LLGuidanceFilter)
             and self.filters[0].eos_after_completed
@@ -1395,7 +1395,6 @@ class Job:
         self._prefill_forced_prefix = []
         if (
             not rq
-            and generator.structured_prefill_chunk_size is not None
             and len(self.sequences) == 1
             and self.prefix_token is None
             and not self.filters_suspended
@@ -1500,7 +1499,7 @@ class Job:
         recurrent checkpoints when applicable. It emits progress events but does not sample new completion tokens.
 
         chunk_size, when given, bounds the forward pass of this call below the generator's max_chunk_size (prompt
-        ingestion alongside generating jobs). An opted-in structured chunk may use the larger load buffer.
+        ingestion alongside generating jobs).
         """
 
         if self.time_first_prefill is None:
@@ -1515,10 +1514,7 @@ class Job:
             cp_pos = self.recurrent_state.position if self.recurrent_state is not None else -1
 
             prefill_start = seq.kv_position
-            window = self.generator.max_chunk_size
-            if chunk_size is not None and chunk_size == self.generator.structured_prefill_chunk_size:
-                window = max(window, chunk_size)
-            prefill_end = seq.kv_position + window
+            prefill_end = seq.kv_position + self.generator.max_chunk_size
             prefill_end = (prefill_end // PAGE_SIZE) * PAGE_SIZE
             prefill_end = min(prefill_end, len(seq.sequence_ids) - 1)
 
@@ -1606,15 +1602,10 @@ class Job:
                     progress += best_match
 
             # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint.
-            # Skip this split for multimodal structured jobs: their tail page lies after unique image embeddings and
-            # is never reused across requests, while splitting doubles full-model prefill passes and adds a D2H copy.
+            # Skip this split for multimodal jobs: their tail page lies after unique image embeddings and is
+            # rarely reused across requests, while splitting doubles full-model prefill passes and adds a D2H copy.
             recurrent_last_page = False
-            skip_last_page = (
-                bool(self.embeddings)
-                and chunk_size is not None
-                and chunk_size == self.generator.structured_prefill_chunk_size
-            )
-            if self.generator.recurrent_cache is not None and not skip_last_page:
+            if self.generator.recurrent_cache is not None and not self.embeddings:
                 seqlen = len(seq.sequence_ids) - 1
                 last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
                 if prefill_start < last_page_b <= prefill_end:
@@ -1804,7 +1795,7 @@ class Job:
     def plan_prefill_chunk(self, chunk_size: int | None) -> tuple[int, int, bool] | None:
         """
         Skip cached full pages and return (prefill_start, prefill_end, recurrent_last_page) for the
-        next uncached prefill window of a single-sequence structured job, or None if nothing remains.
+        next uncached prefill window of a single-sequence job, or None if nothing remains.
         Does not stamp time_first_prefill so deferred jobs keep accurate prefill timing.
         """
         seq = self.sequences[0]
@@ -1813,10 +1804,7 @@ class Job:
 
         cp_pos = self.recurrent_state.position if self.recurrent_state is not None else -1
         prefill_start = seq.kv_position
-        window = self.generator.max_chunk_size
-        if chunk_size is not None and chunk_size == self.generator.structured_prefill_chunk_size:
-            window = max(window, chunk_size)
-        prefill_end = seq.kv_position + window
+        prefill_end = seq.kv_position + self.generator.max_chunk_size
         prefill_end = (prefill_end // PAGE_SIZE) * PAGE_SIZE
         prefill_end = min(prefill_end, len(seq.sequence_ids) - 1)
 
@@ -1848,15 +1836,14 @@ class Job:
             prefill_end = min(prefill_end, cap_end)
 
         if prefill_end <= prefill_start:
+            if prefill_start >= len(seq.sequence_ids) - 1:
+                if self.time_first_prefill is None:
+                    self.time_first_prefill = time.time()
+                seq.prefill_complete = True
             return None
 
         recurrent_last_page = False
-        skip_last_page = (
-            bool(self.embeddings)
-            and chunk_size is not None
-            and chunk_size == self.generator.structured_prefill_chunk_size
-        )
-        if self.generator.recurrent_cache is not None and not skip_last_page:
+        if self.generator.recurrent_cache is not None and not self.embeddings:
             seqlen = len(seq.sequence_ids) - 1
             last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
             if prefill_start < last_page_b <= prefill_end:
