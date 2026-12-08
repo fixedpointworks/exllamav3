@@ -421,7 +421,7 @@ def qsa_sparse_attend_rows(
 
 
 # ----------------------------------------------------------------------------------------------
-# Exact union-grouped QSA sparse prefill (fp16 K/V, R >= 256)
+# Exact union-grouped QSA sparse prefill (fp16 or quantized K/V, R >= 256)
 #
 # Consecutive query tokens select heavily overlapping sets of compressed blocks (~60-75%
 # overlap for G=5 tokens on Qwen3.8). Packing G * group_size query heads into BM=64 and
@@ -516,13 +516,16 @@ def _qsa_union_compact_kernel(
 @triton.jit(do_not_specialize = ["R", "pos0", "kv_rows", "max_u"])
 def _qsa_union_attn_kernel(
     q,              # (R, n_q_heads, head_dim) fp16
-    k_cache,        # (kv_rows, n_kv_heads, head_dim) fp16
-    v_cache,        # (kv_rows, n_kv_heads, head_dim) fp16
+    k_cache,        # (kv_rows, n_kv_heads, head_dim) fp16, or packed int32 pages when QCK > 0
+    v_cache,        # (kv_rows, n_kv_heads, head_dim) fp16, or packed int32 pages when QCV > 0
     union_phys,     # (n_groups, max_u) i32
     union_blks,     # (n_groups, max_u) i32
     union_masks,    # (n_groups, max_u) u8
     union_len,      # (n_groups,) i32
     o,              # (R, n_q_heads, head_dim) fp16
+    k_scales,       # (rows, token_dim // 32) fp16 group scales (QCK > 0)
+    v_scales,       # same for V (QCV > 0)
+    h32,            # (32, 32) fp16 H32 / sqrt(32) (QCK or QCV > 0)
     R,
     pos0,
     kv_rows,
@@ -536,6 +539,8 @@ def _qsa_union_attn_kernel(
     BM: tl.constexpr,
     BLOCK_BLKS: tl.constexpr,
     SPLIT_D: tl.constexpr,
+    QCK: tl.constexpr = 0,
+    QCV: tl.constexpr = 0,
 ):
     kv_head = tl.program_id(0)
     g = tl.program_id(1)
@@ -566,6 +571,8 @@ def _qsa_union_attn_kernel(
     else:
         offs_d = tl.arange(0, head_dim)
         q_tile = tl.load(q_base + offs_d[None, :], mask = valid_m[:, None], other = 0.0)
+        if QCK > 0:
+            q_tile = _rot_h32(q_tile, h32, BM, head_dim)
         acc = tl.zeros((BM, head_dim), tl.float32)
 
     U = tl.load(union_len + g)
@@ -585,7 +592,10 @@ def _qsa_union_attn_kernel(
         ptok = tl.load(up_base + u_off, mask = u_valid, other = 0).to(tl.int64) + or_idx
         kv_valid = u_valid & (ptok < kv_rows)
         bmask = tl.load(um_base + u_off, mask = u_valid, other = 0)
-        kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
+        if QCK > 0 or QCV > 0:
+            ptok_c = tl.where(kv_valid, ptok, 0)
+        if QCK == 0 or QCV == 0:
+            kv_row_base = (ptok[:, None] * n_kv_heads + kv_head) * head_dim
 
         if SPLIT_D:
             k0 = tl.trans(tl.load(k_cache + kv_row_base + od0[None, :], mask = kv_valid[:, None], other = 0.0))
@@ -593,7 +603,11 @@ def _qsa_union_attn_kernel(
             k1 = tl.trans(tl.load(k_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0))
             scores = tl.dot(q1, k1, scores) * qk_scale_log2e
         else:
-            k_tile = tl.trans(tl.load(k_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0))
+            if QCK > 0:
+                k_tile = _qc_load_kt(k_cache, k_scales, ptok_c, kv_head, offs_d, kv_valid,
+                                     QCK, n_kv_heads, head_dim, head_dim)
+            else:
+                k_tile = tl.trans(tl.load(k_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0))
             scores = tl.dot(q_tile, k_tile) * qk_scale_log2e
 
         valid = valid_m[:, None] & kv_valid[None, :] & ((bmask[None, :] & q_bit[:, None]) != 0)
@@ -615,7 +629,11 @@ def _qsa_union_attn_kernel(
             v1 = tl.load(v_cache + kv_row_base + od1[None, :], mask = kv_valid[:, None], other = 0.0)
             acc1 = tl.dot(ph, v1, acc1 * alpha[:, None])
         else:
-            v_tile = tl.load(v_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0)
+            if QCV > 0:
+                v_tile = _qc_load_v(v_cache, v_scales, ptok_c, kv_head, offs_d, kv_valid,
+                                    QCV, n_kv_heads, head_dim, head_dim)
+            else:
+                v_tile = tl.load(v_cache + kv_row_base + offs_d[None, :], mask = kv_valid[:, None], other = 0.0)
             acc = tl.dot(ph, v_tile, acc * alpha[:, None])
         m = m_new
 
@@ -625,7 +643,10 @@ def _qsa_union_attn_kernel(
         tl.store(o_base + od0[None, :], (acc0 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
         tl.store(o_base + od1[None, :], (acc1 / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
     else:
-        tl.store(o_base + offs_d[None, :], (acc / denom[:, None]).to(tl.float16), mask = valid_m[:, None])
+        o_tile = (acc / denom[:, None]).to(tl.float16)
+        if QCV > 0:
+            o_tile = _rot_h32(o_tile, h32, BM, head_dim)
+        tl.store(o_base + offs_d[None, :], o_tile, mask = valid_m[:, None])
 
 
 def qsa_union_eligible(
@@ -659,8 +680,8 @@ def qsa_union_eligible(
 
 def qsa_sparse_attend_union(
     q: torch.Tensor,               # (R, n_q_heads, head_dim) fp16 contiguous
-    k: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
-    v: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16 contiguous
+    k: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16, or packed int32 pages with qc
+    v: torch.Tensor,               # (rows, n_kv_heads, head_dim) fp16, or packed int32 pages with qc
     pool_idx: torch.Tensor,        # (R, KP_pool) i32 contiguous, -1 padded
     pos0: int,
     k_sel: int,                    # block_topk
@@ -669,11 +690,25 @@ def qsa_sparse_attend_union(
     block_table: torch.Tensor | None = None,   # (num_pages,) i32 contiguous (PAGED=1) or None
     page_size: int = 0,
     out: torch.Tensor | None = None,
+    qc: tuple | None = None,       # (k_scales, v_scales, k_bits, v_bits) for CacheLayer_quant
+    n_kv_heads: int | None = None, # required with qc
 ) -> torch.Tensor:
     """Exact union-grouped QSA sparse attention for one sequence of R consecutive query rows."""
     R, H, hd = q.shape
-    kvh = k.shape[1]
     dev = q.device
+    if qc is not None:
+        k_scales, v_scales, k_bits, v_bits = qc
+        assert n_kv_heads is not None and block_table is not None, \
+            "qsa_sparse_attend_union: packed K/V requires n_kv_heads and a block table"
+        assert k.is_contiguous() and v.is_contiguous() and k_scales.is_contiguous() and v_scales.is_contiguous()
+        kvh = n_kv_heads
+        h32 = _get_h32(dev)
+        kv_rows = k.shape[0] * k.shape[1] if k.ndim == 3 else k.shape[0]
+    else:
+        k_scales, v_scales, k_bits, v_bits = q, q, 0, 0
+        kvh = k.shape[1]
+        h32 = q
+        kv_rows = k.shape[0]
     kp_pool = pool_idx.shape[1]
     group_size = H // kvh
     BM = 64
@@ -693,9 +728,12 @@ def qsa_sparse_attend_union(
     union_masks = torch.empty((n_groups, max_u), dtype = torch.uint8, device = dev)
     union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
 
-    split_d = hd >= 256
+    is_qc = (k_bits > 0) or (v_bits > 0)
+    split_d = (hd >= 256) and not is_qc
     if ROCM:
-        bn_cands = [(64, 4, 1), (32, 4, 1)]
+        bn_cands = [(32, 4, 1), (16, 4, 1)] if is_qc else [(64, 4, 1), (32, 4, 1)]
+    elif is_qc:
+        bn_cands = [(64, 8, 1), (64, 4, 1), (32, 4, 2), (32, 4, 1), (16, 4, 1)]
     elif split_d and device_capability(dev) == (12, 1):
         # GB10: the narrow kv tile at 4 warps is the fastest at every context length
         bn_cands = [(32, 4, 1), (128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2)]
@@ -706,6 +744,19 @@ def qsa_sparse_attend_union(
     cands = [(bn // cr, nw, ns) for bn, nw, ns in bn_cands if bn >= cr and bn % cr == 0]
 
     with torch.cuda.device(dev):
+        pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
+        block_blks, nw, ns = pick_config(
+            dev, "qsa_union_attn", pick_key, cands,
+            lambda c: shared_bytes(
+                _qsa_union_attn_kernel,
+                (q, k, v, union_phys, union_blks, union_masks, union_len, o,
+                 k_scales, v_scales, h32, R, pos0, kv_rows, max_u),
+                n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
+                scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = c[0], SPLIT_D = split_d,
+                QCK = k_bits, QCV = v_bits,
+                num_warps = c[1], num_stages = c[2],
+            ),
+        )
         bk_sc = min(256, triton.next_power_of_2(max(k_sel, 32)))
         _qsa_union_scatter_kernel[(n_groups, G)](
             pool_idx, bitmap, R, pos0, nb, nb_words,
@@ -718,24 +769,12 @@ def qsa_sparse_attend_union(
             CR = cr, page_size = ps, PAGED = 1 if paged else 0, BC = 256,
             num_warps = 4,
         )
-        kv_rows = k.shape[0]
-        pick_key = (H, kvh, hd, cr, G, BM, split_d)
-        block_blks, nw, ns = pick_config(
-            dev, "qsa_union_attn", pick_key, cands,
-            lambda c: shared_bytes(
-                _qsa_union_attn_kernel,
-                (q, k, v, union_phys, union_blks, union_masks, union_len, o,
-                 R, pos0, kv_rows, max_u),
-                n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
-                scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = c[0], SPLIT_D = split_d,
-                num_warps = c[1], num_stages = c[2],
-            ),
-        )
         _qsa_union_attn_kernel[(kvh, n_groups)](
             q, k, v, union_phys, union_blks, union_masks, union_len, o,
-            R, pos0, kv_rows, max_u,
+            k_scales, v_scales, h32, R, pos0, kv_rows, max_u,
             n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
             scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = block_blks, SPLIT_D = split_d,
+            QCK = k_bits, QCV = v_bits,
             num_warps = nw, num_stages = ns,
         )
     return o

@@ -728,47 +728,45 @@ class QSAIndexer(Module):
         from ..cache.quant import CacheLayer_quant
         bsz, seq = q.shape[:2]
         is_quant = isinstance(layer, CacheLayer_quant)
-        if not is_quant:
-            page_size = layer.k.shape[1]
-            cr = self.compress_ratio
-            if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
-                                      attn.num_kv_heads, attn.head_dim, cr, page_size)
-                   for b in range(bsz)):
-                try:
-                    kp = -(-self.block_topk // 32) * 32
-                    pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
-                    o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
-                    k_flat = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
-                    v_flat = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
-                    pool_flat = layer.pooled.view(-1, self.head_dim)
-                    epp = layer.pooled.shape[1]
-                    bt = block_table.int()
-                    for b in range(bsz):
-                        pos0 = int(cache_seqlens_cpu[b])
-                        bt_b = bt[b].contiguous()
-                        self._select_rows(
-                            q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
-                            pool_idx, block_table = bt_b, epp = epp, expand = False,
-                        )
-                        qsa_sparse_attend_union(
-                            q[b].contiguous(), k_flat, v_flat, pool_idx, pos0,
-                            self.block_topk, cr, attn.sm_scale,
-                            block_table = bt_b, page_size = page_size, out = o[b],
-                        )
-                    return o
-                except NoFittingConfig:
-                    pass
-        indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
-        bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
-            .reshape(bsz * seq, -1).contiguous()
         if is_quant:
-            # Packed pages, dequantized online by the gather kernel
+            # Packed pages, dequantized online by the sparse kernels
             qk, sk, qv, sv, kb, vb = layer.get_qkv()
             k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
         else:
             k_arg = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
             v_arg = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
             qc, page_size = None, layer.k.shape[1]
+
+        cr = self.compress_ratio
+        if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
+                                  attn.num_kv_heads, attn.head_dim, cr, page_size)
+               for b in range(bsz)):
+            try:
+                kp = -(-self.block_topk // 32) * 32
+                pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+                o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                pool_flat = layer.pooled.view(-1, self.head_dim)
+                epp = layer.pooled.shape[1]
+                bt = block_table.int()
+                for b in range(bsz):
+                    pos0 = int(cache_seqlens_cpu[b])
+                    bt_b = bt[b].contiguous()
+                    self._select_rows(
+                        q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
+                        pool_idx, block_table = bt_b, epp = epp, expand = False,
+                    )
+                    qsa_sparse_attend_union(
+                        q[b].contiguous(), k_arg, v_arg, pool_idx, pos0,
+                        self.block_topk, cr, attn.sm_scale,
+                        block_table = bt_b, page_size = page_size, out = o[b],
+                        qc = qc, n_kv_heads = attn.num_kv_heads,
+                    )
+                return o
+            except NoFittingConfig:
+                pass
+        indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
+        bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
+            .reshape(bsz * seq, -1).contiguous()
         o = qsa_sparse_attend_rows(
             q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
             k_arg, v_arg, indices, attn.sm_scale,
