@@ -207,8 +207,19 @@ class Embedding(Module):
 
         # Mixed embeddings when needed
         if indexed_emb and use_indexed_emb:
+            from ..architecture.qwen3_vl import get_hot_gpu_emb
             bsz, seq_len = input_ids.shape
-            combined_emb = torch.empty((bsz, seq_len, self.hidden_size), device = self.device, dtype = out_dtype)
+            # Assemble combined_emb directly on GPU when hot visual embeddings are already on device
+            # (embed_tokens itself prefers CPU, so assembling on CPU would force D2H + fp32 H2D of all image tokens).
+            out_dev = torch.device(self.device) if self.device is not None else torch.device("cpu")
+            if out_dev.type == "cpu":
+                for ie, act in zip(indexed_emb, indexed_act):
+                    if act:
+                        hot_entry = get_hot_gpu_emb(ie)
+                        if hot_entry is not None:
+                            out_dev = hot_entry[0].device
+                            break
+            combined_emb = torch.empty((bsz, seq_len, self.hidden_size), device = out_dev, dtype = out_dtype)
 
             # Prepare deepstack embedding tensors
             if any(ie.deepstack_embeddings is not None for ie in indexed_emb) and indexed_act:
@@ -222,9 +233,18 @@ class Embedding(Module):
             # Insert standard embeddings
             if standard_mask.any():
                 for i in range(bsz):
-                    standard_ids_row = input_ids[i][standard_mask[i]]
+                    pos = standard_mask[i].nonzero(as_tuple = True)[0]
+                    if pos.numel() == 0:
+                        continue
+                    standard_ids_row = input_ids[i].index_select(0, pos)
                     standard_emb_row = self.embedding(standard_ids_row)
-                    combined_emb[i][standard_mask[i]] = standard_emb_row.to(out_dtype)
+                    if out_dev.type == "cuda":
+                        combined_emb[i].index_copy_(
+                            0, pos.to(out_dev, non_blocking = True),
+                            standard_emb_row.to(out_dev, out_dtype, non_blocking = True),
+                        )
+                    else:
+                        combined_emb[i].index_copy_(0, pos, standard_emb_row.to(out_dtype))
 
             # Only normalize standard embeddings
             if self.normalize:
@@ -238,14 +258,39 @@ class Embedding(Module):
             for im, ie, act in zip(indexed_masks, indexed_emb, indexed_act):
                 if not act:
                     continue
+                hot_entry = get_hot_gpu_emb(ie, out_dev) if out_dev.type == "cuda" else None
+                if hot_entry is not None:
+                    hot_gpu, hot_ev = hot_entry
+                    cur_stream = torch.cuda.current_stream(out_dev)
+                    if hot_ev is not None:
+                        cur_stream.wait_event(hot_ev)
+                    hot_gpu.record_stream(cur_stream)
+                else:
+                    hot_gpu = None
+                    ie.ensure_cpu_ready()
                 for i in range(bsz):
-                    indexed_ids_row = input_ids[i][im[i]] - ie.first_index
-                    combined_emb[i][im[i]] = ie.embeddings[indexed_ids_row].to(combined_emb.device, out_dtype)
-
-                    # Prepare deepstack embeddings
-                    if ie.deepstack_embeddings is not None:
-                        for layer, de in enumerate(ie.deepstack_embeddings):
-                            deepstack_emb[layer][i][im[i]] = de[indexed_ids_row].to(combined_emb.device, out_dtype)
+                    pos = im[i].nonzero(as_tuple = True)[0]
+                    if pos.numel() == 0:
+                        continue
+                    indexed_ids_row = input_ids[i].index_select(0, pos) - ie.first_index
+                    if out_dev.type == "cuda":
+                        pos_dev = pos.to(out_dev, non_blocking = True)
+                        if hot_gpu is not None:
+                            src = hot_gpu.index_select(0, indexed_ids_row.to(out_dev, non_blocking = True))
+                            combined_emb[i].index_copy_(0, pos_dev, src if src.dtype == out_dtype else src.to(out_dtype))
+                        else:
+                            combined_emb[i].index_copy_(
+                                0, pos_dev,
+                                ie.embeddings[indexed_ids_row].to(out_dev, out_dtype, non_blocking = True),
+                            )
+                        if ie.deepstack_embeddings is not None:
+                            for layer, de in enumerate(ie.deepstack_embeddings):
+                                deepstack_emb[layer][i].index_copy_(0, pos_dev, de[indexed_ids_row].to(out_dev, out_dtype))
+                    else:
+                        combined_emb[i].index_copy_(0, pos, ie.embeddings[indexed_ids_row].to(out_dtype))
+                        if ie.deepstack_embeddings is not None:
+                            for layer, de in enumerate(ie.deepstack_embeddings):
+                                deepstack_emb[layer][i].index_copy_(0, pos, de[indexed_ids_row].to(out_dtype))
 
             # Save deepstack embeddings to params
             if deepstack_emb is not None:

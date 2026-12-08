@@ -34,6 +34,7 @@ class Qwen3VLPosEmbedding(Module):
         self.out_dtype = out_dtype
 
         self.embedding = None
+        self._pos_cache: dict[tuple, torch.Tensor] = {}
 
 
     def fast_pos_embed_interpolate(self, grid_thw):
@@ -121,6 +122,7 @@ class Qwen3VLPosEmbedding(Module):
     def unload(self):
         self.device = None
         self.embedding = None
+        self._pos_cache.clear()
 
 
     def forward(
@@ -129,8 +131,15 @@ class Qwen3VLPosEmbedding(Module):
         params: dict,
         out_dtype: torch.dtype | None = None
     ):
-        pos_emb = self.fast_pos_embed_interpolate(params["grid_thw"])
-        x += to_device(pos_emb, x.device)
+        grid_thw = params["grid_thw"]
+        key = tuple(grid_thw.flatten().tolist())
+        pos_emb = self._pos_cache.get(key)
+        if pos_emb is None or pos_emb.device != x.device:
+            pos_emb = to_device(self.fast_pos_embed_interpolate(grid_thw), x.device)
+            if len(self._pos_cache) >= 64:
+                self._pos_cache.clear()
+            self._pos_cache[key] = pos_emb
+        x += pos_emb
         return to2(x, out_dtype, self.out_dtype)
 
 

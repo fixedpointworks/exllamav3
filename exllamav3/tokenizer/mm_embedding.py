@@ -119,7 +119,16 @@ class MMEmbedding:
         return self.token_list[self.align_lead - n_pad:]
 
 
+    def ensure_cpu_ready(self):
+        ev = getattr(self, "_cpu_ready_event", None)
+        if ev is not None:
+            ev.synchronize()
+            self._cpu_ready_event = None
+
+
 def send_embeddings(producer, ies: list[MMEmbedding]):
+    for ie in ies:
+        ie.ensure_cpu_ready()
     return {
         "method": "list",
         "data": [

@@ -1,11 +1,12 @@
 from __future__ import annotations
+from collections import OrderedDict
 from typing_extensions import override
 import numpy as np
 import torch
 from ..model.config import Config
 from ..model.model import Model
 from ..util.rope import RopeStyle, RopeSettings
-from .mm_processing.common import convert_to_rgb, normalize_image
+from .mm_processing.common import convert_to_rgb
 from .mm_processing.qwen2 import qwen2_smart_resize, qwen2_position_embedding_grid_2d
 from ..util.file import read_dict,  no_default
 from ..modules import (
@@ -25,6 +26,49 @@ import os, json
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .qwen3_vl_moe import Qwen3VLMoeConfig
+
+
+# Bounded GPU cache for freshly encoded visual embeddings so immediate prefill avoids D2H->H2D stalls
+# while TabbyAPI's host LRU cache still owns CPU memory (strictly capped to prevent VRAM growth).
+_HOT_GPU_EMB_MAX_BYTES = 64 * 1024 * 1024
+_MAX_VISION_BATCH_IMAGES = 4
+_MAX_VISION_BATCH_PATCHES = 16384
+_hot_gpu_emb: OrderedDict[int, tuple[torch.Tensor, torch.cuda.Event | None, int]] = OrderedDict()
+_hot_gpu_emb_bytes = 0
+
+
+def _put_hot_gpu_emb(mme: MMEmbedding, gpu_tensor: torch.Tensor, ready_ev: torch.cuda.Event | None):
+    global _hot_gpu_emb_bytes
+    nbytes = gpu_tensor.numel() * gpu_tensor.element_size()
+    if nbytes > _HOT_GPU_EMB_MAX_BYTES:
+        return
+    key = id(mme)
+    old = _hot_gpu_emb.pop(key, None)
+    if old is not None:
+        _hot_gpu_emb_bytes -= old[2]
+    while _hot_gpu_emb and _hot_gpu_emb_bytes + nbytes > _HOT_GPU_EMB_MAX_BYTES:
+        _, (_, _, sz) = _hot_gpu_emb.popitem(last = False)
+        _hot_gpu_emb_bytes -= sz
+    _hot_gpu_emb[key] = (gpu_tensor, ready_ev, nbytes)
+    _hot_gpu_emb_bytes += nbytes
+    mme._hot_gpu_key = key
+
+
+def get_hot_gpu_emb(
+    mme: MMEmbedding,
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.cuda.Event | None] | None:
+    key = getattr(mme, "_hot_gpu_key", None)
+    if key is None:
+        return None
+    entry = _hot_gpu_emb.get(key)
+    if entry is None:
+        return None
+    t, ev, _ = entry
+    if device is not None and t.device != device:
+        return None
+    _hot_gpu_emb.move_to_end(key)
+    return t, ev
 
 
 class Qwen3VLConfig(Config):
@@ -176,6 +220,7 @@ class Qwen3VLVisionModel(Model):
         self.caps.update({
             "image_input": True,
             "default_vision_bits": 6,
+            "mixed_size_image_batch": True,
         })
         v = self.config.vision
 
@@ -280,6 +325,11 @@ class Qwen3VLVisionModel(Model):
         ]
 
 
+    def _vision_device(self) -> torch.device:
+        dev = getattr(self.modules[0], "device", None) if self.modules else None
+        return dev if dev is not None and dev.type == "cuda" else torch.device("cpu")
+
+
     def preprocess(
         self,
         images: Image | list[Image]
@@ -291,10 +341,8 @@ class Qwen3VLVisionModel(Model):
 
         # Make list and truncate to whole number of spatial patches
         if not isinstance(images, list):
-            mode = "image"
             images = [images]
         else:
-            mode = "video"
             g = pp.temporal_patch_size
             frames = len(images)
             if frames > 1:
@@ -317,16 +365,24 @@ class Qwen3VLVisionModel(Model):
         if old_size != new_size:
             images = [image.resize(new_size, resample = resample) for image in images]
 
-        # Convert to numpy array and normalize
-        images = [np.array(image).astype(np.float32) for image in images]
-        images = [image * pp.rescale_factor for image in images]
-        images = [normalize_image(image, image_mean, image_std) for image in images]
-
-        # Reshape and convert to tensor
-        patches = np.array(images)
-        patches = patches.transpose(0, 3, 1, 2)
+        dev = self._vision_device()
+        raw = torch.from_numpy(np.stack([np.asarray(image) for image in images]))
+        if dev.type == "cuda":
+            raw = raw.to(dev, non_blocking = True)
+            norm_cache = getattr(self, "_norm_consts", None)
+            if norm_cache is None or norm_cache[0] != dev:
+                mean_t = torch.tensor(image_mean, dtype = torch.float32, device = dev)
+                std_t = torch.tensor(image_std, dtype = torch.float32, device = dev)
+                self._norm_consts = (dev, mean_t, std_t)
+            _, mean_t, std_t = self._norm_consts
+            patches = raw.float()
+            patches.mul_(pp.rescale_factor).sub_(mean_t).div_(std_t)
+        else:
+            patches = raw.float()
+            patches.mul_(pp.rescale_factor).sub_(patches.new_tensor(image_mean)).div_(patches.new_tensor(image_std))
+        patches = patches.half().permute(0, 3, 1, 2)
         if patches.shape[0] == 1:
-            patches = np.tile(patches, (pp.temporal_patch_size, 1, 1, 1))
+            patches = patches.expand(pp.temporal_patch_size, -1, -1, -1)
         channels = patches.shape[1]
         grid_t = patches.shape[0] // pp.temporal_patch_size
         grid_h = new_size[1] // pp.patch_size
@@ -342,18 +398,13 @@ class Qwen3VLVisionModel(Model):
             v.spatial_merge_size,
             pp.patch_size,
         )
-        patches = patches.transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
+        patches = patches.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
         flatten_patches = patches.reshape(
             grid_t * grid_h * grid_w,
             channels * pp.temporal_patch_size * pp.patch_size ** 2
         )
 
-        if mode == "image":
-            image = torch.from_numpy(flatten_patches).half()
-            return image, new_size, (grid_t, grid_h, grid_w)
-        else:
-            video = torch.from_numpy(flatten_patches).half()
-            return video, new_size, (grid_t, grid_h, grid_w)
+        return flatten_patches, new_size, (grid_t, grid_h, grid_w)
 
 
     def default_load_shape_dtype(self, chunk_size):
@@ -371,65 +422,140 @@ class Qwen3VLVisionModel(Model):
         return { "grid_thw": torch.tensor([[1, 86, 128]]) }
 
 
-    def get_image_embeddings(
-        self,
-        tokenizer: Tokenizer,
-        image: Image | list[Image],
-        text_alias: str | None = None,
-    ):
+    def _cached_inv_freq(self, grid_thw: tuple[int, int, int]) -> torch.Tensor:
         v = self.config.vision
+        dev = self._vision_device()
+        cache = getattr(self, "_inv_freq_cache", None)
+        if cache is None:
+            cache = self._inv_freq_cache = {}
+        key = (grid_thw, dev)
+        inv_freq = cache.get(key)
+        if inv_freq is None:
+            inv_freq = qwen2_position_embedding_grid_2d(grid_thw, v.head_dim, v.spatial_merge_size, v.rope_theta)
+            if dev.type == "cuda":
+                inv_freq = inv_freq.to(dev)
+            if len(cache) >= 64:
+                cache.clear()
+            cache[key] = inv_freq
+        return inv_freq
 
-        if isinstance(image, list):
-            assert text_alias is None, "Cannot apply single alias to list of images"
-            image_tensor = []
-            for i in image:
-                t, prep_image_size, grid_thw = self.preprocess(i)
-                image_tensor.append(t.unsqueeze(0))
-            image_tensor = torch.cat(image_tensor, dim = 0)
-            return_batch = True
-        else:
-            image_tensor, prep_image_size, grid_thw = self.preprocess(image)
-            image = [image]
-            image_tensor = image_tensor.unsqueeze(0)
-            return_batch = False
 
-        inv_freq = qwen2_position_embedding_grid_2d(grid_thw, v.head_dim, v.spatial_merge_size, v.rope_theta)
+    def _encode_same_grid_batch(
+        self,
+        images: list[Image],
+        tensors: list[torch.Tensor],
+        prep_sizes: list[tuple],
+        grid_thw: tuple[int, int, int],
+        text_alias: str | None = None,
+    ) -> list[MMEmbedding]:
+        v = self.config.vision
+        image_tensor = torch.stack(tensors, dim = 0) if len(tensors) > 1 else tensors[0].unsqueeze(0)
+        inv_freq = self._cached_inv_freq(grid_thw)
+        if len(tensors) > 1:
+            inv_freq = inv_freq.unsqueeze(0).expand(len(tensors), -1, -1).contiguous()
         params = {
             "causal": False,
             "grid_thw": torch.tensor([grid_thw], dtype = torch.int),
             "inv_freq": inv_freq
         }
 
-        embedding_tensor = self.forward(
+        gpu_embedding = self.forward(
             image_tensor,
             params = params,
-        ).cpu()
+        )
 
-        num_emb_tokens = embedding_tensor.shape[1]
+        # Give every image its own independent GPU and pinned-CPU storage so LRU eviction and
+        # host cache accounting never pin an entire batch's backing allocation.
+        bsz = gpu_embedding.shape[0]
+        num_emb_tokens = gpu_embedding.shape[1]
+        is_cuda = gpu_embedding.device.type == "cuda"
+        gpu_rows = [gpu_embedding[i].clone() if bsz > 1 else gpu_embedding[0] for i in range(bsz)]
+        if is_cuda:
+            cpu_rows = []
+            for gr in gpu_rows:
+                cr = torch.empty(gr.shape, dtype = gr.dtype, pin_memory = True)
+                cr.copy_(gr, non_blocking = True)
+                cpu_rows.append(cr)
+            ready_ev = torch.cuda.Event()
+            ready_ev.record(torch.cuda.current_stream(gpu_embedding.device))
+        else:
+            cpu_rows = gpu_rows
+            ready_ev = None
+
+        id_start = self.config.vision_start_token_id
+        id_end = self.config.vision_end_token_id
+        deepstack_list = params.get("deepstack")
         mmes = []
-        for i in range(embedding_tensor.shape[0]):
-            id_start = self.config.vision_start_token_id
-            id_end = self.config.vision_end_token_id
+        for i in range(bsz):
             token_string = torch.tensor([[id_start] + [-1] * num_emb_tokens + [id_end]], dtype = torch.long)
-
             mme = MMEmbedding(
-                embeddings = embedding_tensor[i],
+                embeddings = cpu_rows[i],
                 text_alias = text_alias,
                 token_string = token_string,
-                deepstack_embeddings = [de.squeeze(0) for de in params["deepstack"]] if "deepstack" in params else None,
+                deepstack_embeddings = (
+                    [de[i].clone() if bsz > 1 else de[0] for de in deepstack_list]
+                    if deepstack_list is not None
+                    else None
+                ),
                 grid_thw = grid_thw,
                 mrope_merge_size = v.spatial_merge_size
             )
+            if ready_ev is not None:
+                mme._cpu_ready_event = ready_ev
+                _put_hot_gpu_emb(mme, gpu_rows[i], ready_ev)
 
             mme.metadata.update({
-                "original_size": image[i].size,
-                "preprocessed_size": prep_image_size,
+                "original_size": images[i].size,
+                "preprocessed_size": prep_sizes[i],
                 "model_architecture": self.config.architecture,
             })
-
             mmes.append(mme)
+        return mmes
 
-        return mmes if return_batch else mmes[0]
+
+    def get_image_embeddings(
+        self,
+        tokenizer: Tokenizer,
+        image: Image | list[Image],
+        text_alias: str | None = None,
+    ):
+        if isinstance(image, list):
+            assert text_alias is None, "Cannot apply single alias to list of images"
+            if not image:
+                return []
+            # Group by target grid_thw first using cheap size math, then preprocess and encode
+            # in VRAM-bounded chunks so large multi-image requests never spike GPU memory.
+            v = self.config.vision
+            pp = self.config.vision_pp
+            groups: dict[tuple[int, int, int], list[tuple[int, Image]]] = {}
+            for idx, img in enumerate(image):
+                new_size = qwen2_smart_resize(
+                    img.size,
+                    pp.patch_size * v.spatial_merge_size,
+                    pp.min_pixels,
+                    pp.max_pixels,
+                )
+                grid_thw = (1, new_size[1] // pp.patch_size, new_size[0] // pp.patch_size)
+                groups.setdefault(grid_thw, []).append((idx, img))
+            out: list[MMEmbedding | None] = [None] * len(image)
+            for grid_thw, items in groups.items():
+                patches_per_img = max(1, grid_thw[0] * grid_thw[1] * grid_thw[2])
+                max_batch = max(1, min(_MAX_VISION_BATCH_IMAGES, _MAX_VISION_BATCH_PATCHES // patches_per_img))
+                for off in range(0, len(items), max_batch):
+                    chunk = items[off:off + max_batch]
+                    prepped = [self.preprocess(img) for _, img in chunk]
+                    mmes = self._encode_same_grid_batch(
+                        [img for _, img in chunk],
+                        [p[0] for p in prepped],
+                        [p[1] for p in prepped],
+                        grid_thw,
+                    )
+                    for (idx, _), mme in zip(chunk, mmes):
+                        out[idx] = mme
+            return out
+
+        image_tensor, prep_image_size, grid_thw = self.preprocess(image)
+        return self._encode_same_grid_batch([image], [image_tensor], [prep_image_size], grid_thw, text_alias)[0]
 
 
     @override
