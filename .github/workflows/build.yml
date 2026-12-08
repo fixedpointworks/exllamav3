@@ -23,6 +23,7 @@ on:
           - temp_win_t212
           - rocm
           - sdist
+          - sm89_cu128
 
 permissions:
   contents: write
@@ -106,6 +107,9 @@ jobs:
                         and c["torch"] == "2.12.0" and c["pyver"] in ("3.10", "3.12")]
           elif target == "rocm":
               combos = [c for c in combos if c["rocm"]]
+          elif target == "sm89_cu128":
+              combos = [dict(os = "ubuntu-22.04", pyver = "3.13.3", cuda = "12.8.1", rocm = "",
+                             torch = "2.11.0", cudaarch = "8.9")]
 
           # One job per OS, backend and torch saves the compiler cache (Python 3.12 where present);
           # the other Python versions of the same torch only restore it, their compiles being
@@ -165,7 +169,7 @@ jobs:
         id: package_version
         run: |
           $versionString = Get-Content $(Join-Path 'exllamav3' 'version.py') -raw
-          if ($versionString -match '__version__ = "(\d+\.(?:\d+\.?(?:dev\d+)?)*)"') {
+          if ($versionString -match '__version__ = "(\d+\.(?:\d+\.?(?:dev\d+)?)*(?:\.post\d+)?)"') {
             Write-Output $('::notice file=build.yml,title=Package Version::Detected package version is: {0}' -f $Matches[1])
             Write-Output "PACKAGE_VERSION=$($Matches[1])" >> "$env:GITHUB_OUTPUT"
           }
@@ -635,6 +639,9 @@ jobs:
 
           # --- Build wheel
           $BUILDTAG = "+cu${{ steps.cuda_deps.outputs.CUDA_VERSION_BUILD }}-torch${{ matrix.torch }}"
+          if ("${{ inputs.target }}" -eq "sm89_cu128") {
+            $BUILDTAG = "$BUILDTAG.sm89"
+          }
           $env:BUILD_TARGET = "cuda"
           $env:TORCH_CUDA_ARCH_LIST = '${{ matrix.cudaarch }}'
           # Kernel images must be stored compressed: with every architecture in the list the
@@ -814,7 +821,7 @@ jobs:
           file: ./dist/*.whl
           tag: ${{ format('v{0}', steps.package_version.outputs.PACKAGE_VERSION) }}
           file_glob: true
-          overwrite: true
+          overwrite: false
           release_name: ${{ steps.package_version.outputs.PACKAGE_VERSION }}
 
       # Smoke builds never publish; the wheel lands as a workflow artifact instead so it can
@@ -840,7 +847,7 @@ jobs:
         id: package_version
         run: |
           $versionString = Get-Content $(Join-Path 'exllamav3' 'version.py') -raw
-          if ($versionString -match '__version__ = "(\d+\.(?:\d+\.?(?:dev\d+)?)*)"') {
+          if ($versionString -match '__version__ = "(\d+\.(?:\d+\.?(?:dev\d+)?)*(?:\.post\d+)?)"') {
             Write-Output $('::notice file=build.yml,title=Package Version::Detected package version is: {0}' -f $Matches[1])
             Write-Output "PACKAGE_VERSION=$($Matches[1])" >> "$env:GITHUB_OUTPUT"
           }
@@ -874,5 +881,5 @@ jobs:
           file: ./dist/*
           tag: ${{ format('v{0}', steps.package_version.outputs.PACKAGE_VERSION) }}
           file_glob: true
-          overwrite: true
+          overwrite: false
           release_name: ${{ steps.package_version.outputs.PACKAGE_VERSION }}
