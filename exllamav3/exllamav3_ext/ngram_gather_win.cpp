@@ -298,7 +298,7 @@ void ngram_gather_cpu
                 "ngram_gather_cpu: uids must be contiguous int64 CPU");
     TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_cpu: bad out");
     int64_t U = uids.numel();
-    TORCH_CHECK(out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
                 "ngram_gather_cpu: out shape");
     if (!U || !row_bytes) return;
     const int64_t* up = (const int64_t*) uids.data_ptr();
@@ -375,6 +375,66 @@ int64_t ngram_gather_start_cpu
 void ngram_gather_wait_cpu(int64_t handle)
 {
     (void) handle;
+}
+
+int64_t ngram_gather_multi_start_cpu
+(
+    const at::Tensor& shard_fds,
+    const at::Tensor& shard_offsets,
+    const at::Tensor& shard_rows,
+    int64_t rows_per_shard,
+    int64_t row_bytes,
+    const at::Tensor& uids,
+    at::Tensor out,
+    int64_t cache_id
+)
+{
+    (void) cache_id;
+    TORCH_CHECK(shard_fds.device().is_cpu() && shard_fds.dtype() == at::kLong && shard_fds.is_contiguous(),
+                "ngram_gather_multi_start_cpu: bad shard_fds");
+    TORCH_CHECK(shard_offsets.device().is_cpu() && shard_offsets.dtype() == at::kLong && shard_offsets.is_contiguous(),
+                "ngram_gather_multi_start_cpu: bad shard_offsets");
+    TORCH_CHECK(shard_rows.device().is_cpu() && shard_rows.dtype() == at::kLong && shard_rows.is_contiguous(),
+                "ngram_gather_multi_start_cpu: bad shard_rows");
+    TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
+                "ngram_gather_multi_start_cpu: bad uids");
+    TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_multi_start_cpu: bad out");
+    int64_t S = shard_fds.numel();
+    TORCH_CHECK(S > 0 && shard_offsets.numel() == S && shard_rows.numel() == S && rows_per_shard > 0 && row_bytes > 0,
+                "ngram_gather_multi_start_cpu: bad shard metadata");
+    int64_t U = uids.numel();
+    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+                "ngram_gather_multi_start_cpu: out shape");
+    if (!U) return 0;
+    const int64_t* fds = (const int64_t*) shard_fds.data_ptr();
+    const int64_t* offs = (const int64_t*) shard_offsets.data_ptr();
+    const int64_t* srows = (const int64_t*) shard_rows.data_ptr();
+    const int64_t* up = (const int64_t*) uids.data_ptr();
+    for (int64_t i = 0; i < U; )
+    {
+        int64_t u0 = up[i];
+        TORCH_CHECK_INDEX(u0 >= 0, "ngram_gather_multi_start_cpu: row index out of range");
+        int64_t s = u0 / rows_per_shard;
+        TORCH_CHECK_INDEX(s < S && (u0 - s * rows_per_shard) < srows[s],
+                          "ngram_gather_multi_start_cpu: row index out of range");
+        int64_t j = i + 1;
+        while (j < U)
+        {
+            int64_t uj = up[j];
+            if (uj < 0 || uj / rows_per_shard != s) break;
+            TORCH_CHECK_INDEX((uj - s * rows_per_shard) < srows[s],
+                              "ngram_gather_multi_start_cpu: row index out of range");
+            ++j;
+        }
+        ngram_gather_cpu(fds[s], offs[s], row_bytes, uids.slice(0, i, j), s * rows_per_shard, out.slice(0, i, j));
+        i = j;
+    }
+    return 0;
+}
+
+void ngram_cache_invalidate_cpu(int64_t cache_id)
+{
+    (void) cache_id;
 }
 
 #endif

@@ -42,6 +42,23 @@ void ngram_gather_wait_cpu
     int64_t handle
 );
 
+int64_t ngram_gather_multi_start_cpu
+(
+    const at::Tensor& shard_fds,
+    const at::Tensor& shard_offsets,
+    const at::Tensor& shard_rows,
+    int64_t rows_per_shard,
+    int64_t row_bytes,
+    const at::Tensor& uids,
+    at::Tensor out,
+    int64_t cache_id
+);
+
+void ngram_cache_invalidate_cpu
+(
+    int64_t cache_id
+);
+
 void ngram_dequant
 (
     const at::Tensor& packed,

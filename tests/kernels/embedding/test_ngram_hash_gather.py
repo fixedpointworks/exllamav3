@@ -362,3 +362,158 @@ def test_ngram_gather_async_bounds(table_file):
     with pytest.raises(IndexError, match = "out of range"):
         ext.ngram_gather_start_cpu(fd, base, row_bytes, torch.tensor([-1, 0], dtype = torch.int64), 0, ROWS, out)
     ext.ngram_gather_wait_cpu(0)
+
+
+@pytest.mark.platform("linux")
+def test_ngram_gather_multi_and_hot_cache(table_file):
+    _, fd, base, row_bytes, _ = table_file
+    # Split the test table into 5 shards (last shard short) to exercise multi-shard routing + coalescing + cache
+    rps = 1200
+    n_shards = (ROWS + rps - 1) // rps
+    fds = torch.full((n_shards,), fd, dtype = torch.int64)
+    offs = torch.tensor([base + s * rps * row_bytes for s in range(n_shards)], dtype = torch.int64)
+    srows = torch.tensor([min(rps, ROWS - s * rps) for s in range(n_shards)], dtype = torch.int64)
+
+    cache_id = 987654321
+    ext.ngram_cache_invalidate_cpu(cache_id)
+    try:
+        # 1. Scattered + contiguous runs spanning shard boundaries (populates cache)
+        uids = sorted(set(scattered(256, 31) + [rps - 2, rps - 1, rps, rps + 1, ROWS - 2, ROWS - 1]))
+        u = torch.tensor(uids, dtype = torch.int64)
+        out = torch.full((len(uids) + 2, row_bytes // 2), -1, dtype = torch.int16)
+        h = ext.ngram_gather_multi_start_cpu(fds, offs, srows, rps, row_bytes, u, out, cache_id)
+        ext.ngram_gather_wait_cpu(h)
+        exp = expect_rows(table_file, uids)
+        assert rows_equal(out[: len(uids)], exp)
+        assert (out[len(uids):] == -1).all()
+
+        # 2. Second lookup of the exact same uids must hit the hot-row cache inline (handle == 0) and stay byte-exact
+        out2 = torch.full_like(out, -2)
+        h2 = ext.ngram_gather_multi_start_cpu(fds, offs, srows, rps, row_bytes, u, out2, cache_id)
+        assert h2 == 0
+        assert rows_equal(out2[: len(uids)], exp)
+
+        # 3. Large gather (>512 runs) mixing cached hits and uncached misses across shards
+        big_uids = sorted(set(scattered(900, 32) + uids[:64]))
+        bu = torch.tensor(big_uids, dtype = torch.int64)
+        bout = torch.full((len(big_uids), row_bytes // 2), -3, dtype = torch.int16)
+        hb = ext.ngram_gather_multi_start_cpu(fds, offs, srows, rps, row_bytes, bu, bout, cache_id)
+        ext.ngram_gather_wait_cpu(hb)
+        assert rows_equal(bout, expect_rows(table_file, big_uids))
+
+        # 4. Out-of-range uids rejected cleanly before reading
+        bad_out = torch.zeros((2, row_bytes // 2), dtype = torch.int16)
+        with pytest.raises(IndexError, match = "out of range"):
+            ext.ngram_gather_multi_start_cpu(fds, offs, srows, rps, row_bytes,
+                                             torch.tensor([0, ROWS], dtype = torch.int64), bad_out, cache_id)
+        with pytest.raises(IndexError, match = "out of range"):
+            ext.ngram_gather_multi_start_cpu(fds, offs, srows, rps, row_bytes,
+                                             torch.tensor([-1, 0], dtype = torch.int64), bad_out, cache_id)
+        # 5. Non-2D output tensor (e.g. empty trailing dim) rejected cleanly
+        bad_3d = torch.empty((2, row_bytes // 2, 0), dtype = torch.int16)
+        with pytest.raises(RuntimeError, match = "out shape"):
+            ext.ngram_gather_multi_start_cpu(fds, offs, srows, rps, row_bytes,
+                                             torch.tensor([0, 1], dtype = torch.int64), bad_3d, cache_id)
+
+        # 6. Async gather keeps out tensor alive even if caller drops its reference before wait
+        async_uids = torch.tensor(scattered(600, 39), dtype = torch.int64)
+        tmp_out = torch.empty((len(async_uids), row_bytes // 2), dtype = torch.int16)
+        ha = ext.ngram_gather_multi_start_cpu(fds, offs, srows, rps, row_bytes, async_uids, tmp_out, 0)
+        del tmp_out
+        ext.ngram_gather_wait_cpu(ha)
+    finally:
+        ext.ngram_cache_invalidate_cpu(cache_id)
+
+
+@pytest.mark.platform("linux")
+def test_row_table_reopens_closed_fd(tmp_path, table_file, monkeypatch):
+    # Closing a shard's DiskTensorHandle (as stc.close() does after model load) sets h.fd = None;
+    # RowTable._ensure_shard_meta() must detect the closed handle, reopen it, rotate _cache_id
+    # (so replaced files never serve stale cached rows), and RowTable.close() must close all fds.
+    from exllamav3.loader.safetensors import DiskTensorHandle
+    from exllamav3.modules.row_table import RowTable, _PinSet
+
+    # Keep this nogpu test runnable on CPU-only machines (avoid CUDA pin_memory=True in _PinSet.grow)
+    def _cpu_grow(self, n: int, row_words: int, row_dtype: torch.dtype):
+        if self.uids is None or self.uids.numel() < n or self.packed.shape[1] != row_words \
+                or self.packed.dtype != row_dtype:
+            self.packed = torch.empty((n, row_words), dtype = row_dtype)
+            self.inverse = torch.empty(n, dtype = torch.int64)
+            self.heads = torch.empty(n, dtype = torch.int32)
+            self.uids = torch.empty(n, dtype = torch.int64)
+    monkeypatch.setattr(_PinSet, "grow", _cpu_grow)
+
+    src_path, _, base, row_bytes, _ = table_file
+    width = row_bytes // 2
+    rps = 2000
+    # Work on a private copy so we can atomically replace the file while closed
+    p = tmp_path / "table_copy.bin"
+    raw = bytearray(src_path.read_bytes())
+    p.write_bytes(raw)
+    stores = [
+        DiskTensorHandle("s0", str(p), base, [rps, width], torch.bfloat16),
+        DiskTensorHandle("s1", str(p), base + rps * row_bytes, [ROWS - rps, width], torch.bfloat16),
+    ]
+    tbl = RowTable("t", ["s0", "s1"])
+    tbl.stores = stores
+    tbl.on_disk = True
+    tbl.rows_per_shard = rps
+    tbl.num_rows = ROWS
+    tbl.row_words = width
+    tbl.row_dtype = torch.bfloat16
+    tbl._cache_id = 123456789
+    try:
+        uids = torch.tensor([3, rps - 1, rps, rps + 5], dtype = torch.int64)
+        exp1 = expect_rows(table_file, uids.tolist())
+
+        # Prime cached shard metadata and hot-row cache, then close shard handles as stc.close() does
+        out1 = torch.empty((len(uids), width), dtype = torch.bfloat16)
+        for h in tbl._gather_rows_async(uids, out1):
+            ext.ngram_gather_wait_cpu(h)
+        assert rows_equal(out1.view(torch.int16), exp1)
+        old_cid = tbl._cache_id
+
+        for s in stores:
+            s.close()
+            assert s.fd is None
+
+        # Atomically replace the file on disk with inverted bytes while closed; NO manual invalidate!
+        p_new = tmp_path / "table_copy_new.bin"
+        raw2 = bytearray(raw)
+        for u in uids.tolist():
+            off = base + u * row_bytes
+            for k in range(row_bytes):
+                raw2[off + k] ^= 0xFF
+        p_new.write_bytes(raw2)
+        p_new.replace(p)
+
+        # Reopen handles BEFORE gather (exact prefetch() order where OS commonly reuses the same fd int!)
+        for s in stores:
+            s._ensure_open()
+
+        # Next gather must detect the _open_gen change, rotate _cache_id, and read the new bytes
+        out2 = torch.empty((len(uids), width), dtype = torch.bfloat16)
+        for h in tbl._gather_rows_async(uids, out2):
+            ext.ngram_gather_wait_cpu(h)
+        assert all(s.fd is not None for s in stores)
+        assert tbl._cache_id != old_cid
+        exp2 = torch.bitwise_not(exp1)
+        assert rows_equal(out2.view(torch.int16), exp2)
+
+        # Prefetch completed before close+replace must be retired (not returned stale) on lookup/prefetch
+        def _resolve(ids_in, pin):
+            return ids_in, True
+        tbl.prefetch(uids, len(uids), _resolve)
+        tbl._pending[0]["future"].result()
+        for s in stores:
+            s.close()
+        p_orig = tmp_path / "table_copy_orig.bin"
+        p_orig.write_bytes(raw)
+        p_orig.replace(p)
+        for s in stores:
+            s._ensure_open()
+        looked = tbl.lookup(uids, len(uids), _resolve, lambda rows, pin, U: rows, torch.device("cpu"))
+        assert rows_equal(looked.view(torch.int16), exp1)
+    finally:
+        tbl.close()
+        assert all(s.fd is None for s in stores)

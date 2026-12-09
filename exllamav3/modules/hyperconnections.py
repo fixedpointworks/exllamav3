@@ -21,6 +21,19 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # (gated_residual_triton.py) and fold the previous site's apply_ into the next mix;
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
+_gr_decode_mma_enable = os.environ.get("EXL3_GR_DECODE_MMA", "1") != "0"
+_cuda_dev_major: dict[int, int] = {}
+
+
+def _cuda_major(dev: torch.device) -> int:
+    if dev.type != "cuda":
+        return 0
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    maj = _cuda_dev_major.get(idx)
+    if maj is None:
+        maj = torch.cuda.get_device_capability(idx)[0]
+        _cuda_dev_major[idx] = maj
+    return maj
 
 # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
@@ -458,8 +471,23 @@ class GatedResidual(Module):
     {key}.input_mix_weight_up.weight and, for the site form, {key}.block_inject_weight.weight.
     """
 
-    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
-    DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
+    FUSED_MAX_R = 8             # legacy scalar decode pair ceiling
+    DECODE_FOLD_MAX_R = 8       # legacy scalar decode fold ceiling
+    MMA_MAX_R = 32              # SM80+ Tensor-Core MMA decode ceiling (matches GR_DECODE_MMA_MAX_R in hc_mix.cu)
+
+    def _fused_max_r(self, dev: torch.device, params: dict | None = None) -> int:
+        if (
+            not ROCM
+            and _gr_decode_mma_enable
+            and self._use_fast_mix(params)
+            and self.hc_mult == 4
+            and self.hidden_size % 64 == 0
+            and self.rank > 0 and self.rank % 16 == 0
+            and _cuda_major(dev) >= 8
+        ):
+            # Matches smem_mma = R * (LR + 8) * 2 <= 32768 in hc_mix.cu
+            return max(self.FUSED_MAX_R, min(self.MMA_MAX_R, 32768 // (2 * (self.rank + 8))))
+        return self.FUSED_MAX_R
 
     def __init__(
         self,
@@ -698,7 +726,8 @@ class GatedResidual(Module):
         xw = self._weighted_copy(s3, params)
 
         pend = params.get("hc_pending") if params is not None else None
-        if R > self.FUSED_MAX_R and self._use_fast_mix(params):
+        max_r = self._fused_max_r(dev, params)
+        if R > max_r and self._use_fast_mix(params):
             from .gated_residual_triton import gr_mix_triton
             y_prev = post_prev = None
             can_fold = (
@@ -723,7 +752,7 @@ class GatedResidual(Module):
                 if can_fold:
                     hc_flush(params)
 
-        if R <= self.FUSED_MAX_R:
+        if R <= max_r:
             # Decode/MTP-class row counts (the fused path's whole domain) take bucketed
             # workspaces from the per-device static cache, shared by every GatedResidual site
             # on the device: a site's outputs are consumed (block input, apply_) before the
@@ -735,7 +764,7 @@ class GatedResidual(Module):
             if pend is not None:
                 can_fold = (
                     not ROCM and _gr_mix_fast_enable
-                    and R <= self.DECODE_FOLD_MAX_R
+                    and R <= max_r
                     and self.rank > 0 and self.rank % 2 == 0
                     and xw is None and pend[3] is None
                     and pend[0].data_ptr() == s3.data_ptr()
@@ -861,18 +890,19 @@ class GatedResidual(Module):
             y2 = y2.half()
         x3 = x.view(R, self.hc_mult, self.hidden_size)
         nxt = self.next_site
-        # Non-TP prefill (Triton) and non-TP CUDA decode (R <= DECODE_FOLD_MAX_R): defer the
+        nxt_max_r = nxt._fused_max_r(x.device, params) if nxt is not None else self.FUSED_MAX_R
+        # Non-TP prefill (Triton) and non-TP CUDA decode (R <= nxt_max_r): defer the
         # residual update into the next linked GatedResidual site's mix so hc_apply is fused
         # (no separate launch or xw copy). Any non-GatedResidual reader, device boundary, or MTP
         # state tap flushes params["hc_pending"] via hc_flush().
         can_defer_prefill = (
-            R > self.FUSED_MAX_R
+            R > nxt_max_r
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt._use_fast_mix(params)
         )
         can_defer_decode = (
             not ROCM and _gr_mix_fast_enable
-            and R <= self.DECODE_FOLD_MAX_R
+            and R <= nxt_max_r
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt.rank > 0 and nxt.rank % 2 == 0
             and "backend" not in params
@@ -888,7 +918,7 @@ class GatedResidual(Module):
         # (the prefill path applies the weight itself). Same static bucket for every site on
         # the device: the copy is consumed by the very next mix on the stream.
         xw = None
-        if nxt is not None and R <= self.FUSED_MAX_R and nxt.w_h is not None and nxt.w_h.device == x.device:
+        if nxt is not None and R <= nxt_max_r and nxt.w_h is not None and nxt.w_h.device == x.device:
             xw_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, self.hc_mult, self.hidden_size, x.device)
             xc = self._xw_cache
             if xc is not None and xc[0] == xw_key:

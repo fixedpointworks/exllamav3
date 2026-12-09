@@ -299,6 +299,7 @@ class DiskTensorHandle:
         self.row_shape = list(shape[1:])
         self.row_bytes = math.prod(shape[1:]) * esize if len(shape) > 1 else esize
         self.fd = None
+        self._open_gen = 0
 
     def _ensure_open(self):
         if self.fd is None:
@@ -308,6 +309,7 @@ class DiskTensorHandle:
                 self.fd = _win_open_stream(self.filename)
             else:
                 self.fd = os.open(self.filename, os.O_RDONLY)
+            self._open_gen += 1
         return self.fd
 
     def close(self):

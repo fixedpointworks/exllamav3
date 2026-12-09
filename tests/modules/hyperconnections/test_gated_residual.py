@@ -543,3 +543,135 @@ def test_triton_rescale_is_row_independent(device):
     p_a, m_a = m._mix(x_a)
     p_b, m_b = m._mix(x_b)
     assert torch.equal(p_a[0], p_b[0]) and torch.equal(m_a[0], m_b[0])
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("D, rank, use_combine", [
+    (2048, 256, True),
+    (2048, 256, False),
+    (2560, 320, True),
+    (512, 512, True),   # smem_mma cap: R <= 31 uses MMA, R = 32 falls back
+])
+def test_fused_decode_mma_wide_rows(device, D, rank, use_combine):
+    m = make_site(device, D, rank, use_combine, seed = 7)
+    for R in (9, 15, 16, 17, 24, 31, 32):
+        torch.manual_seed(R + 100)
+        x = torch.randn(1, R, 4, D, device = device) * 3.0
+        ref_post, ref_mixed = m._mix_ref(x)
+        post, mixed = m._mix(x, cached = False)
+        assert rel(mixed, ref_mixed.view(R, D)) < 3e-3, (D, rank, R)
+        if use_combine:
+            assert rel(post, ref_post.view(R, 4)) < 1e-3, (D, rank, R)
+        else:
+            assert post is None
+        post2, mixed2 = m._mix(x, cached = False)
+        assert torch.equal(mixed, mixed2), (D, rank, R)
+        if use_combine:
+            assert torch.equal(post, post2), (D, rank, R)
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("y_dtype", [torch.half, torch.float])
+def test_fused_decode_mma_folded_and_weighted(device, y_dtype):
+    D, rank = 2048, 256
+    a = make_site(device, D, rank, True, seed = 11)
+    b = make_site(device, D, rank, True, seed = 12)
+    GatedResidual.link_sites([a, b])
+    for R in (9, 16, 17, 32):
+        torch.manual_seed(R + 200)
+        x0 = torch.randn(1, R, 4, D, device = device) * 3.0
+        y = torch.randn(1, R, D, device = device, dtype = y_dtype)
+        post = torch.rand(1, R, 4, device = device) * 2.0
+        x_ref = x0 + post.unsqueeze(-1) * y.float().unsqueeze(-2)
+        ref_post, ref_mixed = b._mix_ref(x_ref)
+
+        # Deferred fold into gr_mix MMA decode path
+        x_fold = x0.clone()
+        params = {}
+        a.apply_(x_fold, y, post, None, params)
+        assert "hc_pending" in params
+        p_f, _, m_f = b.mix(x_fold, params)
+        assert "hc_pending" not in params
+        assert rel(x_fold, x_ref) < 1e-6, R
+        assert rel(m_f.view(R, D), ref_mixed.view(R, D)) < 3e-3, R
+        assert rel(p_f.view(R, 4), ref_post.view(R, 4)) < 1e-3, R
+
+        # TP deterministic path (backend in params) must keep R > 8 on deterministic int8 tiled (no MMA wide-R)
+        x_tp = x0.clone()
+        params_tp = {"backend": True}
+        a.apply_(x_tp, y, post, None, params_tp)
+        assert "hc_pending" not in params_tp
+        assert "gr_weighted" not in params_tp
+        p_t, _, m_t = b.mix(x_tp, params_tp)
+        assert rel(m_t.view(R, D), ref_mixed.view(R, D)) < 3e-3, R
+        assert rel(p_t.view(R, 4), ref_post.view(R, 4)) < 1e-3, R
+
+    # R <= 8 under TP still uses weighted handoff into gr_mix
+    x8 = torch.randn(1, 8, 4, D, device = device) * 3.0
+    y8 = torch.randn(1, 8, D, device = device, dtype = y_dtype)
+    post8 = torch.rand(1, 8, 4, device = device) * 2.0
+    params_tp8 = {"backend": True}
+    a.apply_(x8, y8, post8, None, params_tp8)
+    assert "gr_weighted" in params_tp8
+    b.mix(x8, params_tp8)
+    assert "gr_weighted" not in params_tp8
+
+
+def test_fused_decode_mma_extreme_spike_and_guards(monkeypatch, device):
+    """
+    1. Extreme post-RMSNorm spike (> 65504) must stay finite (no FP16 inf * 0 -> NaN) on MMA wide-R.
+    2. H != 4 and EXL3_GR_MIX_FAST=0 must not route R > 8 into gr_mix.
+    """
+    if device.type != "cuda" or torch.version.hip is not None:
+        pytest.skip("CUDA SM80+ only")
+    if torch.cuda.get_device_capability(device)[0] < 8:
+        pytest.skip("requires SM80+")
+
+    # 1. Astra counterexample: one-hot stream, norm_w=2048, zero projections -> normed elem ~9.26e4,
+    #    expected mixed ~4.63e4 (finite in FP16), zero NaN.
+    D, rank = 2048, 256
+    m = make_site(device, D, rank, True, seed = 91)
+    m.w_h.fill_(2048.0)
+    m.norm_w.fill_(2048.0)
+    m.proj_h.zero_()
+    m.upx_h.zero_()
+    m.down_h.zero_()
+    m.up_h.zero_()
+    m.inject_h.zero_()
+    x = torch.zeros(1, 9, 4, D, device = device, dtype = torch.float32)
+    x[:, :, :, 0] = 1.0
+    ref_post, ref_mixed = m._mix_ref(x)
+    post, _, mixed = m.mix(x, {})
+    assert torch.isfinite(mixed).all() and torch.isfinite(post).all()
+    assert rel(mixed.view(9, D), ref_mixed.view(9, D)) < 2e-3
+    assert rel(post.view(9, 4), ref_post.view(9, 4)) < 1e-4
+
+    # 1b. Second Astra spike counterexample: down projection has 1 on spike col of all 4 heads,
+    #     up remains zero -> latent SiLU ~9.26e4 (> FP16 max) must also stay finite with zero NaN.
+    for hh in range(4):
+        m.proj_h[0, hh * D] = 1.0
+        m.down_h[0, hh * D] = 1.0
+    ref_post2, ref_mixed2 = m._mix_ref(x)
+    post2, _, mixed2 = m.mix(x, {})
+    assert torch.isfinite(mixed2).all() and torch.isfinite(post2).all()
+    assert rel(mixed2.view(9, D), ref_mixed2.view(9, D)) < 2e-3
+    assert rel(post2.view(9, 4), ref_post2.view(9, 4)) < 1e-4
+
+    # 2. H=2 with R=9 must stay on cuBLAS/fallback (never crash inside gr_mix H=4 assertion)
+    m_h2 = GatedResidual(None, "h2", hc_mult = 2, hidden_size = 256, rms_norm_eps = 1e-6, use_combine = True)
+    m_h2.w_h = torch.ones((2, 256), dtype = torch.half, device = device)
+    m_h2.rank = 64
+    m_h2.proj_m = 66
+    m_h2.proj_h = torch.zeros((66, 2 * 256), dtype = torch.half, device = device)
+    m_h2.upx_h = torch.zeros((2, 256 // 4, 64, 4), dtype = torch.half, device = device)
+    m_h2.up_h = torch.zeros((2 * 256, 64), dtype = torch.half, device = device)
+    m_h2.tiled = False
+    assert m_h2._fused_max_r(device, {}) == GatedResidual.FUSED_MAX_R
+    x_h2 = torch.randn(1, 9, 2, 256, device = device)
+    p_h2, _, mix_h2 = m_h2.mix(x_h2, {})
+    assert torch.isfinite(mix_h2).all() and torch.isfinite(p_h2).all()
+
+    # 3. EXL3_GR_MIX_FAST=0 must disable wide-R MMA
+    import exllamav3.modules.hyperconnections as hc_mod
+    monkeypatch.setattr(hc_mod, "_gr_mix_fast_enable", False)
+    assert m._fused_max_r(device, {}) == GatedResidual.FUSED_MAX_R

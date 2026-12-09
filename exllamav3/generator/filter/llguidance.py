@@ -105,6 +105,8 @@ class LLGuidanceFilter(Filter):
         self._consumed = 0
         self._bitmask = np.empty(((self._ll_tokenizer.vocab_size + 31) // 32,), dtype = np.int32)
         self._bitmask_torch = torch.from_numpy(self._bitmask).unsqueeze(0)
+        self._spec_bitmask = None
+        self._spec_bitmask_torch = None
         self._start()
 
     def _start(self):
@@ -157,6 +159,45 @@ class LLGuidanceFilter(Filter):
         self._matcher.unsafe_compute_mask_ptr(bm.ctypes.data, bm.size * bm.itemsize)
         self._check_error()
         return self._bitmask_torch
+
+    def speculative_logit_masks(self, draft_ids: list[int]) -> torch.Tensor:
+        """
+        Compute packed int32 bitmasks for position 0 plus each consecutive position reachable along
+        `draft_ids` while the matcher stays active and accepts the draft token. Operates on a
+        `deep_copy()` of the matcher so the live matcher state is never mutated or corrupted.
+        """
+        need = 1 + len(draft_ids)
+        words = self._bitmask.size
+        if self._spec_bitmask is None or self._spec_bitmask.shape[0] < need:
+            cap = max(need, 8)
+            self._spec_bitmask = np.empty((cap, words), dtype = np.int32)
+            self._spec_bitmask_torch = torch.from_numpy(self._spec_bitmask)
+        buf = self._spec_bitmask
+        row_bytes = words * buf.itemsize
+        vocab = self._ll_tokenizer.vocab_size
+
+        m = self._matcher.deep_copy()
+        m.unsafe_compute_mask_ptr(buf[0].ctypes.data, row_bytes)
+        if m.is_error():
+            raise RuntimeError(f"llguidance matcher error: {m.get_error()}")
+        count = 1
+        for tok in draft_ids:
+            if m.is_stopped() or m.is_error():
+                break
+            if tok < 0 or tok >= vocab:
+                break
+            prev_row = buf[count - 1]
+            if not ((int(prev_row[tok >> 5]) >> (tok & 31)) & 1):
+                break
+            if not m.consume_token(tok):
+                break
+            if m.is_stopped() or m.is_error():
+                break
+            m.unsafe_compute_mask_ptr(buf[count].ctypes.data, row_bytes)
+            if m.is_error():
+                raise RuntimeError(f"llguidance matcher error: {m.get_error()}")
+            count += 1
+        return self._spec_bitmask_torch[:count]
 
     def forced_prefix(self, limit: int) -> list[int]:
         """Suggested draft IDs. The target sampler must still verify every position."""

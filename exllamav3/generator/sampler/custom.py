@@ -78,6 +78,8 @@ class SS_Base:
         return False
     def reqs_torch_seed(self):
         return False
+    def is_stateful(self):
+        return type(self) not in _STATELESS_STEPS
 
 
 class SS_NoOp(SS_Base):
@@ -1137,12 +1139,36 @@ class SS_AdaptiveP(SS_Base):
         return None
 
 
+_STATELESS_STEPS = (
+    SS_NoOp,
+    SS_Argmax,
+    SS_Sample,
+    SS_Sample_mn,
+    SS_Fused,
+    SS_Temperature,
+    SS_Normalize,
+    SS_Sort,
+    SS_TopK,
+    SS_TopP,
+    SS_MinP,
+    SS_BanTokens,
+    SS_LogitBias,
+    SS_XTC,
+    SS_RepP,
+    SS_PresFreqP,
+    SS_DRY,
+)
+
+
 class CustomSampler(Sampler):
     def __init__(
         self,
         steps: list[SS_Base]
     ):
         super().__init__()
+        # Subclasses that override forward() may keep custom cross-step state; treat them as
+        # stateful unless they explicitly set self.is_stateful = False after super().__init__().
+        self.is_stateful = (type(self).forward is not CustomSampler.forward)
 
         # Simplify the stack (identity steps become no-ops), then collapse an eligible tail
         # into the fused kernel step. Leading penalty and ban steps are kept as-is; they feed
@@ -1163,6 +1189,7 @@ class CustomSampler(Sampler):
                 continue
             self.reqs_past_ids = self.reqs_past_ids or step.reqs_past_ids()
             self.reqs_torch_seed = self.reqs_torch_seed or step.reqs_torch_seed()
+            self.is_stateful = self.is_stateful or step.is_stateful()
             simplified.append(step)
 
         head = []

@@ -296,6 +296,7 @@ class Job:
         self.logit_masks = []
         self.pinned_logit_mask = None
         self.pinned_logit_bitmask = None
+        self.pinned_spec_logit_bitmask = None
         self.device_logit_mask = None
         self.logits_device = None
         self._prefill_forced_prefix: list[int] = []
@@ -355,6 +356,17 @@ class Job:
                 pin_memory = True
             )
         return self.pinned_logit_bitmask
+
+
+    def get_pinned_spec_logit_bitmasks(self, rows: int):
+        if self.pinned_spec_logit_bitmask is None or self.pinned_spec_logit_bitmask.shape[0] < rows:
+            self.pinned_spec_logit_bitmask = torch.empty(
+                (max(rows, 8), self.generator.padded_vocab_size // 32),
+                dtype = torch.int32,
+                device = "cpu",
+                pin_memory = True
+            )
+        return self.pinned_spec_logit_bitmask
 
 
     def _expand_bitmask(self, bitmask: torch.Tensor) -> torch.Tensor:

@@ -2525,62 +2525,126 @@ class Generator:
         if self.target_recurrent:
             batch_states = [job.recurrent_state.target for job in batch_jobs]
 
-        # GPU workload is scheduled here, so launch any sampling filters that can run in the background
-        for job in batch_jobs:
-            if job.new_tokens < 0: continue
-            assert len(job.filter_futures) == 0
-            for f in job.filters:
-                if not f.is_active: continue
-                if f.use_background_worker():
-                    job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+        # GPU workload is scheduled here, so launch any sampling filters that can run in the background.
+        # For speculative verification with a single active LLGuidanceFilter and a stateless sampler,
+        # pre-compute the bitmask chain along the job's draft tokens while model.forward() runs so
+        # Pass 1 can sample all reachable positions in one GPU sync. Any failure across the entire
+        # submit -> forward -> mask-collection span drains every background worker launched this round.
+        spec_llg_futures = {}
+        spec_llg_masks = {}
+        draft_rows_list = draft_tokens.tolist() if draft_tokens is not None and not _NO_BATCH_READBACK else None
+        try:
+            row_idx = 0
+            for job in batch_jobs:
+                job_row = row_idx
+                row_idx += len(job.sequences)
+                if job.new_tokens < 0: continue
+                assert len(job.filter_futures) == 0
+                if (
+                    draft_rows_list is not None
+                    and len(job.filters) == 1
+                    and isinstance(job.filters[0], LLGuidanceFilter)
+                    and job.filters[0].is_active
+                    and job.filters[0].trigger_token is None
+                    and job.filters[0].use_background_worker()
+                    and len(job.sequences) == 1
+                    and job.checkpoint is None
+                    and not job.banned_strings
+                    and job.forced_ids is None
+                    and not job.filters_suspended
+                    and job.new_tokens >= max(0, job.min_new_tokens)
+                    and not job.sampler.reqs_past_ids
+                    and not getattr(job.sampler, "is_stateful", True)
+                ):
+                    spec_llg_futures[id(job)] = self.filter_pool.submit(
+                        job.filters[0].speculative_logit_masks,
+                        draft_rows_list[job_row],
+                    )
+                    continue
+                for f in job.filters:
+                    if not f.is_active: continue
+                    if f.use_background_worker():
+                        job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+                    else:
+                        job.filter_futures.append(None)
+
+            # Get logit batch from model. Forward writes new K/V entries into the cache for the supplied positions and
+            # returns logits for either one target token or a target-plus-draft verification window.
+            params = {
+                "attn_mode": "flash_attn",
+                "block_table": block_index,
+                "cache": self.cache,
+                "cache_seqlens": cache_seqlens,
+                "recurrent_states": batch_states,
+                "indexed_embeddings": active_embeddings,
+                "positions": positions,
+                "recurrent_history": draft_tokens is not None,
+                "pinned_staging": True,
+            }
+            self._upload_arena(arena, batch_size, max_pages_batch, use_offsets, params)
+            if self.prev_ids:
+                params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
+            if self.draft_model:
+                params.update(self.draft_model.draft_verifier_params)
+            batch_logits = self.model.forward(
+                input_ids = batch_ids,
+                params = params,
+            )
+
+            # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
+            # references to recurrent state objects past this iteration.
+            p_export_states = params.get("export_states")
+            p_cache_seqlens = params.get("cache_seqlens")
+            params = None
+
+            # Background filters were launched before forward(); synchronous filters run now to overlap CPU work with
+            # queued GPU execution as much as possible.
+            for job in batch_jobs:
+                if job.new_tokens < 0: continue
+                if id(job) in spec_llg_futures: continue
+                assert len(job.logit_masks) == 0
+                for f in job.filters:
+                    if not f.is_active: continue
+                    if f.use_background_worker():
+                        job.logit_masks.append(None)
+                    else:
+                        job.logit_masks.append(f.get_next_logit_mask())
+
+            # Collect speculative LLGuidance masks and prepare past IDs / logit masks for all jobs
+            for job in batch_jobs:
+                fut = spec_llg_futures.get(id(job))
+                if fut is not None:
+                    masks_cpu = fut.result()
+                    k = masks_cpu.shape[0]
+                    pinned_m = job.get_pinned_spec_logit_bitmasks(k)[:k]
+                    w = min(masks_cpu.shape[-1], pinned_m.shape[-1])
+                    pinned_m[:, :w].copy_(masks_cpu[:, :w])
+                    if w < pinned_m.shape[-1]:
+                        pinned_m[:, w:] = 0
+                    dev_masks = pinned_m.to(job.logits_device, non_blocking = True)
+                    spec_llg_masks[id(job)] = dev_masks
+                    job.device_logit_mask = dev_masks[0:1]
+                    job.prepare_sampling_past_ids()
                 else:
-                    job.filter_futures.append(None)
-
-        # Get logit batch from model. Forward writes new K/V entries into the cache for the supplied positions and
-        # returns logits for either one target token or a target-plus-draft verification window.
-        params = {
-            "attn_mode": "flash_attn",
-            "block_table": block_index,
-            "cache": self.cache,
-            "cache_seqlens": cache_seqlens,
-            "recurrent_states": batch_states,
-            "indexed_embeddings": active_embeddings,
-            "positions": positions,
-            "recurrent_history": draft_tokens is not None,
-            "pinned_staging": True,
-        }
-        self._upload_arena(arena, batch_size, max_pages_batch, use_offsets, params)
-        if self.prev_ids:
-            params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
-        if self.draft_model:
-            params.update(self.draft_model.draft_verifier_params)
-        batch_logits = self.model.forward(
-            input_ids = batch_ids,
-            params = params,
-        )
-
-        # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
-        # references to recurrent state objects past this iteration.
-        p_export_states = params.get("export_states")
-        p_cache_seqlens = params.get("cache_seqlens")
-        params = None
-
-        # Background filters were launched before forward(); synchronous filters run now to overlap CPU work with
-        # queued GPU execution as much as possible.
-        for job in batch_jobs:
-            if job.new_tokens < 0: continue
-            assert len(job.logit_masks) == 0
-            for f in job.filters:
-                if not f.is_active: continue
-                if f.use_background_worker():
-                    job.logit_masks.append(None)
-                else:
-                    job.logit_masks.append(f.get_next_logit_mask())
-
-        # Prepare past IDs (for sequences that need them for repetition penalty etc.) and logit masks where needed
-        for job in batch_jobs:
-            job.prepare_logit_mask()
-            job.prepare_sampling_past_ids()
+                    job.prepare_logit_mask()
+                    job.prepare_sampling_past_ids()
+        except BaseException:
+            # Drain all background filter workers launched this round before any error escapes
+            for fut in spec_llg_futures.values():
+                try:
+                    fut.result()
+                except BaseException:
+                    pass
+            for job in batch_jobs:
+                for fut in job.filter_futures:
+                    if fut is not None:
+                        try:
+                            fut.result()
+                        except BaseException:
+                            pass
+                job.filter_futures.clear()
+                job.logit_masks.clear()
+            raise
 
         # TODO: Batch sampling
         # Pass to jobs to sample
@@ -2698,18 +2762,26 @@ class Generator:
                     and job.checkpoint is None
                     and job.forced_ids is None
                     and job.new_tokens >= job.min_new_tokens
+                    and not getattr(job.sampler, "is_stateful", True)
                 )
                 if not can_stage_first:
                     continue
-                batchable = (
-                    not any(f.is_active or f.trigger_token is not None for f in job.filters)
-                    and not job.sampler.reqs_past_ids
-                )
-                stage_n = W if batchable else 1
+                dev_spec = spec_llg_masks.get(id(job))
+                if dev_spec is not None:
+                    stage_n = min(W, dev_spec.shape[0])
+                else:
+                    batchable = (
+                        not any(f.is_active or f.trigger_token is not None for f in job.filters)
+                        and not job.sampler.reqs_past_ids
+                        and not getattr(job.sampler, "is_stateful", True)
+                    )
+                    stage_n = W if batchable else 1
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
                 staged = []
                 for i in range(stage_n):
+                    if dev_spec is not None:
+                        job.device_logit_mask = dev_spec[i:i + 1]
                     sampled = job.receive_logits(job_logits[:, i:i + 1, :])
                     is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
                     if is_cuda:
@@ -2810,21 +2882,33 @@ class Generator:
                             job.accepted_draft_tokens += 1
                             accepted_length += 1
 
-                            # Advance filters
-                            for f in job.filters:
-                                if not f.is_active: continue
-                                # Both lists take one entry per active filter (prepare_logit_mask indexes them
-                                # in step)
-                                if f.use_background_worker():
-                                    job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
-                                    job.logit_masks.append(None)
-                                else:
-                                    job.logit_masks.append(f.get_next_logit_mask())
-                                    job.filter_futures.append(None)
+                            if staged is None or i + 1 >= len(staged):
+                                try:
+                                    # Advance filters
+                                    for f in job.filters:
+                                        if not f.is_active: continue
+                                        # Both lists take one entry per active filter (prepare_logit_mask indexes them
+                                        # in step)
+                                        if f.use_background_worker():
+                                            job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+                                            job.logit_masks.append(None)
+                                        else:
+                                            job.logit_masks.append(f.get_next_logit_mask())
+                                            job.filter_futures.append(None)
 
-                            # Update masks and past IDs
-                            job.prepare_logit_mask()
-                            job.prepare_sampling_past_ids()
+                                    # Update masks and past IDs
+                                    job.prepare_logit_mask()
+                                    job.prepare_sampling_past_ids()
+                                except BaseException:
+                                    for fut in job.filter_futures:
+                                        if fut is not None:
+                                            try:
+                                                fut.result()
+                                            except BaseException:
+                                                pass
+                                    job.filter_futures.clear()
+                                    job.logit_masks.clear()
+                                    raise
 
                 if staged is not None and positions_used < len(staged):
                     # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew

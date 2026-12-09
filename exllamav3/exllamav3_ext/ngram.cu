@@ -332,18 +332,206 @@ static bool probe_runs_warm(
 #endif
 }
 
-struct GatherJob
+struct MultiRun
 {
     int fd;
-    int64_t base_offset;
-    int64_t row_bytes;
-    int64_t uid_base;
-    const int64_t* up;
-    uint8_t* op;
+    int64_t off;
+    int64_t out_row;
+    int64_t count;
+    int64_t uid0;
+    const uint8_t* mmap_base = nullptr;
+};
+
+// Bounded 4-way set-associative in-RAM cache for hot disk-streamed n-gram rows.
+// Keyed by (cache_id, uid) where cache_id is monotonic per RowTable instance (invalidated on close),
+// so it stays byte-exact with zero fstat overhead and never aliases across reloads.
+// EXL3_NGRAM_CACHE_MB sets data capacity in MiB (default 128, 0 disables).
+struct HotRowCache
+{
+    static constexpr size_t WAYS = 4;
+    static constexpr size_t MAX_ROW_BYTES = 1024;
+    static constexpr int64_t INSERT_MAX_U = 4096;
+
+    struct Tag
+    {
+        uint64_t cid = 0;
+        int64_t uid = 0;
+    };
+
+    std::mutex mx;
+    size_t cap_bytes = 0;
+    size_t row_bytes = 0;
+    size_t n_sets = 0;
+    std::vector<Tag> tags;
+    std::vector<uint8_t> rr;
+    std::vector<uint8_t> data;
+    bool initialized = false;
+
+    static inline uint64_t hash_key(uint64_t cid, int64_t uid)
+    {
+        uint64_t x = (uint64_t) uid ^ (cid * 0x9e3779b97f4a7c15ULL);
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    void ensure_init_locked(size_t rb)
+    {
+        if (initialized) return;
+        const char* env = std::getenv("EXL3_NGRAM_CACHE_MB");
+        long mb = env ? std::atol(env) : 128;
+        if (mb <= 0 || rb == 0 || rb > MAX_ROW_BYTES)
+        {
+            initialized = true;
+            return;
+        }
+        if (mb > 4096) mb = 4096;
+        const size_t budget = (size_t) mb * 1024ULL * 1024ULL;
+        const size_t set_bytes = WAYS * (rb + sizeof(Tag)) + sizeof(uint8_t);
+        if (set_bytes > budget)
+        {
+            initialized = true;
+            return;
+        }
+        size_t sets = 1;
+        while ((sets << 1) * set_bytes <= budget) sets <<= 1;
+
+        // Strong exception safety: allocate all buffers before publishing initialized/n_sets.
+        std::vector<Tag> new_tags(sets * WAYS, Tag{});
+        std::vector<uint8_t> new_rr(sets, 0);
+        std::vector<uint8_t> new_data(sets * WAYS * rb);
+
+        tags.swap(new_tags);
+        rr.swap(new_rr);
+        data.swap(new_data);
+        cap_bytes = budget;
+        row_bytes = rb;
+        n_sets = sets;
+        initialized = true;
+    }
+
+    // Looks up U rows; copies hits directly into out and appends missed indices to misses.
+    void lookup_batch(
+        uint64_t cid,
+        size_t rb,
+        const int64_t* up,
+        int64_t U,
+        uint8_t* op,
+        std::vector<int64_t>& misses
+    )
+    {
+        misses.clear();
+        if (!cid || rb == 0 || rb > MAX_ROW_BYTES)
+        {
+            misses.reserve((size_t) U);
+            for (int64_t i = 0; i < U; ++i) misses.push_back(i);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mx);
+        ensure_init_locked(rb);
+        if (n_sets == 0 || row_bytes != rb)
+        {
+            misses.reserve((size_t) U);
+            for (int64_t i = 0; i < U; ++i) misses.push_back(i);
+            return;
+        }
+        const size_t mask = n_sets - 1;
+        for (int64_t i = 0; i < U; ++i)
+        {
+            const int64_t u = up[i];
+            const size_t set = (size_t) hash_key(cid, u) & mask;
+            const size_t base = set * WAYS;
+            bool hit = false;
+            for (size_t w = 0; w < WAYS; ++w)
+            {
+                const Tag& t = tags[base + w];
+                if (t.cid == cid && t.uid == u)
+                {
+                    std::memcpy(op + (size_t) i * rb, data.data() + (base + w) * rb, rb);
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) misses.push_back(i);
+        }
+    }
+
+    void insert_runs(uint64_t cid, size_t rb, const uint8_t* op, const std::vector<MultiRun>& runs)
+    {
+        if (!cid || runs.empty() || rb == 0 || rb > MAX_ROW_BYTES) return;
+        std::lock_guard<std::mutex> lk(mx);
+        ensure_init_locked(rb);
+        if (n_sets == 0 || row_bytes != rb) return;
+        const size_t mask = n_sets - 1;
+        for (const MultiRun& mr : runs)
+        {
+            for (int64_t k = 0; k < mr.count; ++k)
+            {
+                const int64_t u = mr.uid0 + k;
+                const uint8_t* src = op + (size_t) (mr.out_row + k) * rb;
+                const size_t set = (size_t) hash_key(cid, u) & mask;
+                const size_t base = set * WAYS;
+                size_t slot = WAYS;
+                for (size_t w = 0; w < WAYS; ++w)
+                {
+                    if (tags[base + w].cid == cid && tags[base + w].uid == u)
+                    {
+                        slot = w;
+                        break;
+                    }
+                    if (tags[base + w].cid == 0 && slot == WAYS)
+                        slot = w;
+                }
+                if (slot == WAYS)
+                {
+                    slot = rr[set] & (WAYS - 1);
+                    rr[set] = (uint8_t) ((slot + 1) & (WAYS - 1));
+                }
+                tags[base + slot] = Tag{ cid, u };
+                std::memcpy(data.data() + (base + slot) * rb, src, rb);
+            }
+        }
+    }
+
+    void invalidate(uint64_t cid)
+    {
+        std::lock_guard<std::mutex> lk(mx);
+        if (n_sets == 0) return;
+        if (cid == 0)
+        {
+            std::fill(tags.begin(), tags.end(), Tag{});
+            return;
+        }
+        for (Tag& t : tags)
+        {
+            if (t.cid == cid) t.cid = 0;
+        }
+    }
+};
+
+HotRowCache* hot_row_cache()
+{
+    static HotRowCache* cache = new HotRowCache();   // leaked: outlives detached GatherPool threads
+    return cache;
+}
+
+struct GatherJob
+{
+    int fd = -1;
+    int64_t base_offset = 0;
+    int64_t row_bytes = 0;
+    int64_t uid_base = 0;
+    const int64_t* up = nullptr;
+    uint8_t* op = nullptr;
+    at::Tensor out_owner;                             // keeps out storage alive until ngram_gather_wait_cpu
     std::shared_ptr<MmapRegion> mmap_reg;
     const uint8_t* mmap_base = nullptr;
     std::vector<int64_t> uids_owned;
-    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
+    bool is_multi = false;
+    std::vector<MultiRun> multi_runs;
+    std::vector<std::shared_ptr<MmapRegion>> multi_mmaps;
+    uint64_t insert_cache_id = 0;
+    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1) or multi_runs spans
     size_t next = 0;                                  // guarded by GatherPool::mx
     size_t pending = 0;                               // guarded by done_mx
     std::atomic<bool> failed { false };
@@ -360,6 +548,30 @@ struct GatherPool
 
     static void read_span(GatherJob* c, int64_t i0, int64_t i1)
     {
+        if (c->is_multi)
+        {
+            for (int64_t r = i0; r < i1; ++r)
+            {
+                const MultiRun& mr = c->multi_runs[(size_t) r];
+                int64_t nbytes = mr.count * c->row_bytes;
+                uint8_t* dst = c->op + mr.out_row * c->row_bytes;
+                if (mr.mmap_base)
+                {
+                    std::memcpy(dst, mr.mmap_base + mr.off, (size_t) nbytes);
+                }
+                else
+                {
+                    int64_t pos = 0;
+                    while (pos < nbytes)
+                    {
+                        ssize_t got = pread(mr.fd, dst + pos, (size_t) (nbytes - pos), (off_t) (mr.off + pos));
+                        if (got <= 0) { c->failed.store(true); return; }
+                        pos += got;
+                    }
+                }
+            }
+            return;
+        }
         if (c->mmap_base)
         {
             int64_t i = i0;
@@ -510,19 +722,21 @@ static size_t prepare_large_gather(
     size_t max_workers = (size_t) GATHER_POOL_THREADS;
     if (runs.size() > GATHER_INLINE_MAX_RUNS)
     {
-        auto reg = mmap_cache()->get(job->fd);
-        if (reg)
-        {
-            int64_t min_off = job->base_offset + (job->up[0] - job->uid_base) * job->row_bytes;
-            int64_t max_end = job->base_offset + (job->up[U - 1] - job->uid_base + 1) * job->row_bytes;
-            if (min_off >= 0 && max_end <= (int64_t) reg->size)
-            {
-                job->mmap_reg = std::move(reg);
-                job->mmap_base = job->mmap_reg->base;
-            }
-        }
+        // Only map user-space memcpy when the OS page cache is already warm; cold gathers stay on
+        // parallel pread to avoid multi-threaded kernel mmap_lock contention on major page faults.
         if (probe_runs_warm(job->fd, job->base_offset, job->row_bytes, job->uid_base, job->up, runs))
         {
+            auto reg = mmap_cache()->get(job->fd);
+            if (reg)
+            {
+                int64_t min_off = job->base_offset + (job->up[0] - job->uid_base) * job->row_bytes;
+                int64_t max_end = job->base_offset + (job->up[U - 1] - job->uid_base + 1) * job->row_bytes;
+                if (min_off >= 0 && max_end <= (int64_t) reg->size)
+                {
+                    job->mmap_reg = std::move(reg);
+                    job->mmap_base = job->mmap_reg->base;
+                }
+            }
             int cpus = available_cpus();
             max_workers = (size_t) std::max(1, std::min(cpus, 8));
             max_tasks = std::max<size_t>(2, max_workers * 2);
@@ -548,7 +762,7 @@ void ngram_gather_cpu
                 "ngram_gather_cpu: uids must be contiguous int64 CPU");
     TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_cpu: bad out");
     int64_t U = uids.numel();
-    TORCH_CHECK(out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
                 "ngram_gather_cpu: out shape");
     if (!U || !row_bytes) return;
     const int64_t* up = (const int64_t*) uids.data_ptr();
@@ -625,7 +839,7 @@ int64_t ngram_gather_start_cpu
                 "ngram_gather_start_cpu: uids must be contiguous int64 CPU");
     TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_start_cpu: bad out");
     int64_t U = uids.numel();
-    TORCH_CHECK(out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
                 "ngram_gather_start_cpu: out shape");
     if (!U || !row_bytes) return 0;
     const int64_t* up = (const int64_t*) uids.data_ptr();
@@ -670,7 +884,7 @@ int64_t ngram_gather_start_cpu
     }
     #endif
 
-    auto* job = new GatherJob();
+    auto job = std::make_unique<GatherJob>();
     job->fd = (int) fd;
     job->base_offset = base_offset;
     job->row_bytes = row_bytes;
@@ -678,9 +892,10 @@ int64_t ngram_gather_start_cpu
     job->uids_owned.assign(up, up + U);
     job->up = job->uids_owned.data();
     job->op = op;
-    size_t max_workers = prepare_large_gather(job, runs, U);
-    gather_pool()->submit(job, max_workers);
-    return (int64_t) (uintptr_t) job;
+    job->out_owner = out;
+    size_t max_workers = prepare_large_gather(job.get(), runs, U);
+    gather_pool()->submit(job.get(), max_workers);
+    return (int64_t) (uintptr_t) job.release();
 }
 
 void ngram_gather_wait_cpu(int64_t handle)
@@ -688,13 +903,227 @@ void ngram_gather_wait_cpu(int64_t handle)
     if (!handle) return;
     auto* job = (GatherJob*) (uintptr_t) handle;
     bool failed = false;
+    at::Tensor out_owner;
     {
         py::gil_scoped_release release;
         gather_pool()->drain_and_wait(job);
         failed = job->failed.load();
+        if (!failed && job->is_multi && job->insert_cache_id != 0)
+            hot_row_cache()->insert_runs(job->insert_cache_id, (size_t) job->row_bytes, job->op, job->multi_runs);
+        out_owner = std::move(job->out_owner);
         delete job;
     }
+    out_owner.reset();
     TORCH_CHECK(!failed, "ngram_gather_wait_cpu: short read");
+}
+
+static bool probe_multi_fd_warm(int fd, const std::vector<MultiRun>& runs, const std::vector<size_t>& idxs)
+{
+#ifdef RWF_NOWAIT
+    constexpr size_t PROBE_N = 8;
+    size_t n = idxs.size();
+    if (!n) return true;
+    uint8_t probe_byte = 0;
+    struct iovec iov { &probe_byte, 1 };
+    size_t step = std::max<size_t>(1, n / PROBE_N);
+    for (size_t k = 0, tested = 0; k < n && tested < PROBE_N; k += step, ++tested)
+    {
+        ssize_t got = preadv2(fd, &iov, 1, (off_t) runs[idxs[k]].off, RWF_NOWAIT);
+        if (got != 1) return false;
+    }
+    return true;
+#else
+    (void) fd; (void) runs; (void) idxs;
+    return false;
+#endif
+}
+
+int64_t ngram_gather_multi_start_cpu
+(
+    const at::Tensor& shard_fds,      // (S,) int64 CPU
+    const at::Tensor& shard_offsets,  // (S,) int64 CPU
+    const at::Tensor& shard_rows,     // (S,) int64 CPU
+    int64_t rows_per_shard,
+    int64_t row_bytes,
+    const at::Tensor& uids,           // (U,) int64 CPU, sorted ascending
+    at::Tensor out,                   // (U, row_bytes / itemsize) CPU, contiguous
+    int64_t cache_id                  // 0 = bypass hot-row cache
+)
+{
+    TORCH_CHECK(shard_fds.device().is_cpu() && shard_fds.dtype() == at::kLong && shard_fds.is_contiguous(),
+                "ngram_gather_multi_start_cpu: bad shard_fds");
+    TORCH_CHECK(shard_offsets.device().is_cpu() && shard_offsets.dtype() == at::kLong && shard_offsets.is_contiguous(),
+                "ngram_gather_multi_start_cpu: bad shard_offsets");
+    TORCH_CHECK(shard_rows.device().is_cpu() && shard_rows.dtype() == at::kLong && shard_rows.is_contiguous(),
+                "ngram_gather_multi_start_cpu: bad shard_rows");
+    TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
+                "ngram_gather_multi_start_cpu: uids must be contiguous int64 CPU");
+    TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_multi_start_cpu: bad out");
+    const int64_t S = shard_fds.numel();
+    TORCH_CHECK(S > 0 && shard_offsets.numel() == S && shard_rows.numel() == S && rows_per_shard > 0 && row_bytes > 0,
+                "ngram_gather_multi_start_cpu: bad shard metadata");
+    const int64_t U = uids.numel();
+    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+                "ngram_gather_multi_start_cpu: out shape");
+    if (!U) return 0;
+
+    const int64_t* fds = (const int64_t*) shard_fds.data_ptr();
+    const int64_t* offs = (const int64_t*) shard_offsets.data_ptr();
+    const int64_t* srows = (const int64_t*) shard_rows.data_ptr();
+    const int64_t* up = (const int64_t*) uids.data_ptr();
+    uint8_t* op = (uint8_t*) out.data_ptr();
+
+    for (int64_t i = 0; i < U; ++i)
+    {
+        const int64_t u = up[i];
+        TORCH_CHECK_INDEX(u >= 0, "ngram_gather_multi_start_cpu: row index out of range");
+        const int64_t s = u / rows_per_shard;
+        TORCH_CHECK_INDEX(s < S && (u - s * rows_per_shard) < srows[s],
+                          "ngram_gather_multi_start_cpu: row index out of range");
+    }
+
+    py::gil_scoped_release release;
+
+    const uint64_t cid = cache_id > 0 ? (uint64_t) cache_id : 0ULL;
+    const bool do_insert = (cid != 0ULL && U <= HotRowCache::INSERT_MAX_U);
+
+    std::vector<int64_t> misses;
+    hot_row_cache()->lookup_batch(cid, (size_t) row_bytes, up, U, op, misses);
+    if (misses.empty()) return 0;
+
+    // Coalesce consecutive missed rows belonging to the same shard into contiguous MultiRuns.
+    std::vector<MultiRun> runs;
+    runs.reserve(misses.size());
+    for (size_t m = 0; m < misses.size(); )
+    {
+        const int64_t i0 = misses[m];
+        const int64_t u0 = up[i0];
+        const int64_t s0 = u0 / rows_per_shard;
+        const int64_t local0 = u0 - s0 * rows_per_shard;
+        size_t m1 = m + 1;
+        while (m1 < misses.size())
+        {
+            const int64_t ic = misses[m1];
+            const int64_t uc = up[ic];
+            if (ic == misses[m1 - 1] + 1 && uc == up[misses[m1 - 1]] + 1 && (uc / rows_per_shard) == s0)
+                ++m1;
+            else
+                break;
+        }
+        MultiRun mr;
+        mr.fd = (int) fds[s0];
+        mr.off = offs[s0] + local0 * row_bytes;
+        mr.out_row = i0;
+        mr.count = (int64_t) (m1 - m);
+        mr.uid0 = u0;
+        mr.mmap_base = nullptr;
+        runs.push_back(mr);
+        m = m1;
+    }
+
+    #ifdef RWF_NOWAIT
+    // Try OS page cache inline on decode/small-prefill gathers so warm rows finish without waking the pool
+    // and only truly cold NVMe rows are dispatched to GatherPool.
+    constexpr size_t MULTI_INLINE_MAX_RUNS = 512;
+    if (runs.size() <= MULTI_INLINE_MAX_RUNS)
+    {
+        std::vector<MultiRun> warm_hits;
+        if (do_insert) warm_hits.reserve(runs.size());
+        size_t left = 0;
+        for (size_t r = 0; r < runs.size(); ++r)
+        {
+            const MultiRun& mr = runs[r];
+            const int64_t nbytes = mr.count * row_bytes;
+            struct iovec iov { op + mr.out_row * row_bytes, (size_t) nbytes };
+            ssize_t got = preadv2(mr.fd, &iov, 1, (off_t) mr.off, RWF_NOWAIT);
+            if (got == (ssize_t) nbytes)
+            {
+                if (do_insert) warm_hits.push_back(mr);
+            }
+            else
+            {
+                runs[left++] = mr;
+            }
+        }
+        if (do_insert && !warm_hits.empty())
+            hot_row_cache()->insert_runs(cid, (size_t) row_bytes, op, warm_hits);
+        if (!left) return 0;
+        runs.resize(left);
+    }
+    #endif
+
+    auto job = std::make_unique<GatherJob>();
+    job->is_multi = true;
+    job->row_bytes = row_bytes;
+    job->op = op;
+    job->out_owner = out;
+    job->insert_cache_id = do_insert ? cid : 0ULL;
+    job->multi_runs = std::move(runs);
+
+    size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
+    size_t max_workers = (size_t) GATHER_POOL_THREADS;
+    if (job->multi_runs.size() > GATHER_INLINE_MAX_RUNS)
+    {
+        std::unordered_map<int, std::vector<size_t>> by_fd;
+        for (size_t r = 0; r < job->multi_runs.size(); ++r)
+            by_fd[job->multi_runs[r].fd].push_back(r);
+        bool all_warm = true;
+        for (const auto& kv : by_fd)
+        {
+            const int fd = kv.first;
+            const auto& idxs = kv.second;
+            if (probe_multi_fd_warm(fd, job->multi_runs, idxs))
+            {
+                auto reg = mmap_cache()->get(fd);
+                if (reg)
+                {
+                    bool fit = true;
+                    for (size_t idx : idxs)
+                    {
+                        const MultiRun& mr = job->multi_runs[idx];
+                        if (mr.off < 0 || mr.off + mr.count * row_bytes > (int64_t) reg->size)
+                        {
+                            fit = false;
+                            break;
+                        }
+                    }
+                    if (fit)
+                    {
+                        const uint8_t* base = reg->base;
+                        job->multi_mmaps.push_back(std::move(reg));
+                        for (size_t idx : idxs) job->multi_runs[idx].mmap_base = base;
+                    }
+                }
+            }
+            else
+            {
+                all_warm = false;
+            }
+        }
+        if (all_warm)
+        {
+            int cpus = available_cpus();
+            max_workers = (size_t) std::max(1, std::min(cpus, 8));
+            max_tasks = std::max<size_t>(2, max_workers * 2);
+        }
+    }
+
+    const size_t n_runs = job->multi_runs.size();
+    const size_t group = (n_runs + max_tasks - 1) / max_tasks;
+    job->tasks.reserve((n_runs + group - 1) / group);
+    for (size_t r = 0; r < n_runs; r += group)
+    {
+        size_t r1 = std::min(n_runs, r + group);
+        job->tasks.emplace_back((int64_t) r, (int64_t) r1);
+    }
+
+    gather_pool()->submit(job.get(), max_workers);
+    return (int64_t) (uintptr_t) job.release();
+}
+
+void ngram_cache_invalidate_cpu(int64_t cache_id)
+{
+    hot_row_cache()->invalidate(cache_id > 0 ? (uint64_t) cache_id : 0ULL);
 }
 
 #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp

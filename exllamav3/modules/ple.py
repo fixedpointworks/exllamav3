@@ -759,7 +759,9 @@ class PLELayer(Module):
             n = input_ids.shape[0] * input_ids.shape[1]
             if n < PREFETCH_MIN_TOKENS:
                 tbl = self.ple_embedding.table
-                if tbl is None or not tbl.on_disk or tbl._decode_warm_streak >= 4:
+                if tbl is None or not tbl.on_disk:
+                    return
+                if not hasattr(ext, "ngram_gather_multi_start_cpu") and tbl._decode_warm_streak >= 4:
                     return
                 if _ple_decode_fast and input_ids.shape[0] == 1 and input_ids.shape[1] == 1 and not self.stateless:
                     history, _, _ = self._build_decode_history([int(input_ids.item())], params)
