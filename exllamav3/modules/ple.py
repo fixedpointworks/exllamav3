@@ -753,6 +753,8 @@ class PLELayer(Module):
         then overlaps block 0. A history that doesn't match what forward() then builds is simply
         not used, so this can only affect timing, never results.
         """
+        if params.get("packed_prefill") is not None:
+            return
         if input_ids.dim() == 2:
             n = input_ids.shape[0] * input_ids.shape[1]
             if n < PREFETCH_MIN_TOKENS:
@@ -798,6 +800,36 @@ class PLELayer(Module):
             return out
         # A deferred mHC apply on the incoming streams lands first
         hc_flush(params)
+        packed = params.get("packed_prefill")
+        if packed is not None:
+            bsz, seq = x.shape[:2]
+            assert bsz == 1 and not params.get("recurrent_history", False) and self.tp_owner is None, \
+                "PLELayer packed_prefill requires bsz=1, no recurrent_history, and non-TP"
+            ids = params.get("input_ids")
+            if ids is None:
+                ids = torch.zeros((1, seq), dtype = torch.long)
+            rsg = params.get("recurrent_states")
+            rslots = params.get("recurrent_slots")
+            prev = params.get("prev_ids")
+            cs = params.get("cache_seqlens")
+            base_params = {
+                k: v for k, v in params.items()
+                if k not in ("packed_prefill", "dev_cache", "ple_keep_rows")
+            }
+            seg_outs = []
+            for seg_i, (s0, s1) in enumerate(zip(packed[:-1], packed[1:])):
+                seg_params = dict(base_params)
+                seg_params["input_ids"] = ids[:, s0:s1]
+                if rsg is not None:
+                    seg_params["recurrent_states"] = rsg[seg_i:seg_i + 1]
+                if rslots is not None:
+                    seg_params["recurrent_slots"] = rslots[seg_i:seg_i + 1]
+                if prev is not None:
+                    seg_params["prev_ids"] = prev[seg_i:seg_i + 1]
+                if cs is not None:
+                    seg_params["cache_seqlens"] = cs[seg_i:seg_i + 1]
+                seg_outs.append(self.forward(x[:, s0:s1], seg_params, out_dtype = out_dtype))
+            return seg_outs[0] if len(seg_outs) == 1 else torch.cat(seg_outs, dim = 1)
         bsz, seq = x.shape[:2]
         ids = params.get("input_ids")
         if ids is None:

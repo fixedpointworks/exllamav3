@@ -470,6 +470,41 @@ def test_batch_recon_int8_ragged_matches_per_expert(device, cb, scratch_dtype):
     rel = (out - ref).norm().item() / (ref.norm().item() + 1e-6)
     assert rel < 0.05, f"INT8 ragged MoE relative L2 error too high: {rel}"
 
+    if layer.int8_fused_online:
+        from exllamav3.modules import moe_batch_recon as mbr_mod
+        prev = mbr_mod.RECON_FUSED_I8
+        mbr_mod.RECON_FUSED_I8 = False
+        try:
+            legacy_layer = BatchReconLayer((k, n, K), (k, n, K), (n, k, K), cb, cb, cb,
+                                           "silu", 0.0, device, scales, ragged = True, int8 = True)
+            assert legacy_layer.int8_ragged and not legacy_layer.int8_fused_online
+            legacy_layer.set_static_pointers(*[ptr_table(trell[p], device) for p in ("g", "u", "d")])
+            leg_groups = legacy_layer.plan([e for e in range(E) if counts[e] > 0], lambda e: counts[e])
+            leg_slots = sum(legacy_layer.layout([counts[e] for e in grp])[1] for grp in leg_groups)
+            leg_scratch = torch.empty((leg_slots, k), dtype = scratch_dtype, device = device)
+            leg_base = torch.zeros(E, dtype = torch.long)
+            leg_kind = torch.zeros(E, dtype = torch.long)
+            slot = 0
+            for grp in leg_groups:
+                offs, rows_g = legacy_layer.layout([counts[e] for e in grp])
+                for b, e in enumerate(grp):
+                    leg_base[e] = slot + offs[b]
+                    leg_kind[e] = 2
+                slot += rows_g
+            out_legacy = torch.zeros((rows, k), dtype = torch.float, device = device)
+            slot = 0
+            for grp in leg_groups:
+                rows_g = legacy_layer.layout([counts[e] for e in grp])[1]
+                legacy_layer.run_group(y, out_ext, tok, w, grp, [starts[e] for e in grp], [counts[e] for e in grp],
+                                       out_slab = leg_scratch[slot : slot + rows_g])
+                slot += rows_g
+            ext.exl3_moe_gather(out_legacy, leg_scratch, flat_expert, inv_order, expert_start,
+                                leg_base.to(device), leg_kind.to(device), w)
+            torch.cuda.synchronize(device)
+        finally:
+            mbr_mod.RECON_FUSED_I8 = prev
+        assert torch.equal(out, out_legacy), "online-decoded INT8 ragged MoE must match legacy path bit-for-bit"
+
 
 @torch.inference_mode()
 def test_int8_ragged_edge_cases(device):
@@ -498,3 +533,135 @@ def test_int8_ragged_edge_cases(device):
     with pytest.raises(RuntimeError, match = "aligned"):
         ext.igemm_had_ragged(a, b, y_bad, rs2, suh_ptrs, 1.0, [2])
     _device_still_works(device)
+
+
+@pytest.mark.cc(8, 0)
+@pytest.mark.parametrize("bm_tile", [32, 64])
+@pytest.mark.parametrize("rate_cb", [(3, True, False), (4, False, True), (2.5, False, True), (5, True, False)])
+@pytest.mark.parametrize("out_dtype", [torch.half, torch.float])
+@pytest.mark.parametrize("k", [64, 128, 192, 256])
+@torch.inference_mode()
+def test_exl3_igemm_had_ragged_bit_exact(device, bm_tile, rate_cb, out_dtype, k):
+    if not getattr(ext, "HAS_EXL3_IGEMM_RAGGED", False):
+        pytest.skip("exl3_igemm_had_ragged not in this build")
+    K_rate, mcg, mul1 = rate_cb
+    n = 256
+    counts = [1, 17, 32, 33, 64, 65, 128, 137]
+    B = len(counts)
+    R = sum(counts)
+    g = torch.Generator(device = device).manual_seed(42 + bm_tile + k)
+
+    packed_w = int(round(16 * K_rate))
+    trellises = [
+        torch.randint(-32768, 32768, (k // 16, n // 16, packed_w), dtype = torch.int16, device = device, generator = g)
+        for _ in range(B)
+    ]
+    svhs = [
+        (torch.randint(0, 2, (n,), device = device, generator = g) * 2 - 1).to(torch.half)
+        for _ in range(B)
+    ]
+    t_ptrs = ptr_table(trellises, device)
+    svh_ptrs = ptr_table(svhs, device)
+
+    a = torch.randint(-127, 128, (R, k), dtype = torch.int8, device = device, generator = g)
+    rs = torch.rand((R,), dtype = torch.float, device = device, generator = g) * 0.5 + 0.05
+
+    # Reference: reconstruct_int8_batch + igemm_had_ragged (note reconstruct_int8_batch requires k % 128 == 0,
+    # so for odd-64 K (k=64, 192) pad K up to a multiple of 128 with zero-valued input columns)
+    if k % 128 == 0:
+        b_i8 = torch.empty((B, n, k), dtype = torch.int8, device = device)
+        w_scale = ext.reconstruct_int8_batch(b_i8, t_ptrs, K_rate, mcg, mul1)
+        ref = torch.empty((R, n), dtype = out_dtype, device = device)
+        ext.igemm_had_ragged(a, b_i8, ref, rs, svh_ptrs, w_scale, counts)
+    else:
+        pad_k = 64
+        trellises_pad = [
+            torch.cat([t, torch.zeros((pad_k // 16, n // 16, packed_w), dtype = torch.int16, device = device)], dim = 0).contiguous()
+            for t in trellises
+        ]
+        b_i8 = torch.empty((B, n, k + pad_k), dtype = torch.int8, device = device)
+        w_scale = ext.reconstruct_int8_batch(b_i8, ptr_table(trellises_pad, device), K_rate, mcg, mul1)
+        a_pad = torch.cat([a, torch.zeros((R, pad_k), dtype = torch.int8, device = device)], dim = 1).contiguous()
+        ref = torch.empty((R, n), dtype = out_dtype, device = device)
+        ext.igemm_had_ragged(a_pad, b_i8, ref, rs, svh_ptrs, w_scale, counts)
+
+    # Candidate: single-pass online-decoded exl3_igemm_had_ragged with bm_tile
+    tiles_list = []
+    row_acc = 0
+    for e, c in enumerate(counts):
+        r = 0
+        while r < c:
+            tiles_list.append((row_acc + r, min(bm_tile, c - r), e, 0))
+            r += bm_tile
+        row_acc += c
+    tiles = torch.tensor(tiles_list, dtype = torch.int32, device = device)
+    got = torch.empty((R, n), dtype = out_dtype, device = device)
+    ext.exl3_igemm_had_ragged(a, t_ptrs, got, rs, svh_ptrs, K_rate, mcg, mul1, tiles, bm_tile)
+    torch.cuda.synchronize(device)
+
+    assert torch.equal(got, ref), (
+        f"exl3_igemm_had_ragged mismatch (bm={bm_tile}, k={k}, K={K_rate}, mcg={mcg}, dtype={out_dtype}): "
+        f"max_abs={(got.float() - ref.float()).abs().max().item()}"
+    )
+
+
+@pytest.mark.cc(8, 0)
+@torch.inference_mode()
+def test_exl3_igemm_had_ragged_validation(device):
+    if not getattr(ext, "HAS_EXL3_IGEMM_RAGGED", False):
+        pytest.skip("exl3_igemm_had_ragged not in this build")
+    a = torch.zeros((4, 128), dtype = torch.int8, device = device)
+    t_ptrs = torch.zeros((1,), dtype = torch.long, device = device)
+    svh_ptrs = torch.zeros((1,), dtype = torch.long, device = device)
+    rs = torch.ones((4,), dtype = torch.float, device = device)
+    tiles = torch.tensor([[0, 4, 0, 0]], dtype = torch.int32, device = device)
+    y_bad = torch.empty((4, 129), dtype = torch.float, device = device)[:, :128]
+    with pytest.raises(RuntimeError, match = "aligned"):
+        ext.exl3_igemm_had_ragged(a, t_ptrs, y_bad, rs, svh_ptrs, 3.0, True, False, tiles, 64)
+    y_ok = torch.empty((4, 128), dtype = torch.half, device = device)
+    a_unaligned = torch.zeros((4 * 128 + 1,), dtype = torch.int8, device = device)[1:].view(4, 128)
+    with pytest.raises(RuntimeError, match = "aligned"):
+        ext.exl3_igemm_had_ragged(a_unaligned, t_ptrs, y_ok, rs, svh_ptrs, 3.0, True, False, tiles, 64)
+    with pytest.raises(RuntimeError, match = "K > 0"):
+        ext.exl3_igemm_had_ragged(torch.zeros((4, 0), dtype = torch.int8, device = device), t_ptrs, y_ok, rs, svh_ptrs, 3.0, True, False, tiles, 64)
+    with pytest.raises(RuntimeError, match = "N > 0"):
+        ext.exl3_igemm_had_ragged(a, t_ptrs, torch.empty((4, 0), dtype = torch.half, device = device), rs, svh_ptrs, 3.0, True, False, tiles, 64)
+    with pytest.raises(RuntimeError, match = "bm_tile"):
+        ext.exl3_igemm_had_ragged(a, t_ptrs, y_ok, rs, svh_ptrs, 3.0, True, False, tiles, 48)
+    with pytest.raises(RuntimeError, match = "bm_tile"):
+        ext.exl3_igemm_had_ragged(a, t_ptrs, y_ok, rs, svh_ptrs, 3.0, True, False, tiles, 128)
+    with pytest.raises(RuntimeError, match = "K"):
+        ext.exl3_igemm_had_ragged(a, t_ptrs, y_ok, rs, svh_ptrs, 6.0, True, False, tiles, 64)
+    empty_tiles = torch.empty((0, 4), dtype = torch.int32, device = device)
+    with pytest.raises(RuntimeError, match = "num_tiles"):
+        ext.exl3_igemm_had_ragged(a, t_ptrs, y_ok, rs, svh_ptrs, 3.0, True, False, empty_tiles, 64)
+    # Malformed out-of-bounds tile descriptors must be safely skipped by the device bounds guard (no illegal access),
+    # including tile_rows > BM while bm + tile_rows <= R (R=128, tile_rows=65, BM=64)
+    a128 = torch.zeros((128, 128), dtype = torch.int8, device = device)
+    rs128 = torch.ones((128,), dtype = torch.float, device = device)
+    y128 = torch.full((128, 128), 7.0, dtype = torch.half, device = device)
+    bad_tiles = torch.tensor([[0, 4, 5, 0], [-1, 4, 0, 0], [126, 4, 0, 0], [0, 65, 0, 0]], dtype = torch.int32, device = device)
+    ext.exl3_igemm_had_ragged(a128, t_ptrs, y128, rs128, svh_ptrs, 3.0, True, False, bad_tiles, 64)
+    torch.cuda.synchronize(device)
+    assert torch.equal(y128, torch.full_like(y128, 7.0))
+    _device_still_works(device)
+
+
+@pytest.mark.nogpu
+def test_worst_case_bytes_covers_online_int8_peak(monkeypatch):
+    from exllamav3.modules import moe_batch_recon as mbr_mod
+    monkeypatch.setattr(mbr_mod, "RECON_MB", 1)
+    monkeypatch.setattr(mbr_mod, "RECON_MAX_ROWS", 0)
+    monkeypatch.setattr(mbr_mod, "RECON_TILES", 0)
+    monkeypatch.setattr(mbr_mod, "RECON_ROWS", 64)
+    monkeypatch.setattr(mbr_mod, "RECON_INT8", True)
+    monkeypatch.setattr(mbr_mod, "RECON_FUSED_I8", True)
+    # Wide-intermediate MoE (kd=1024 > kg+ku=256) with an oversized single expert (512 rows > RECON_ROWS=64):
+    # stage_act (g + u + xq_d + rs_d = 512 * (1024*2*2 + 1024 + 4) = 2.502 MiB) strictly dominates stage_gu.
+    est = mbr_mod.worst_case_bytes((128, 1024, 3), (128, 1024, 3), (1024, 128, 3), False, 512, True)
+    expected_act = 512 * (1024 * 2 * 2 + 1024 + 4)
+    assert est >= expected_act, f"worst_case_bytes underestimated oversized online INT8 peak: {est} < {expected_act}"
+    # With INT8 disabled, single oversized FP16 ragged expert must also not be truncated to RECON_ROWS=64
+    monkeypatch.setattr(mbr_mod, "RECON_INT8", False)
+    est_fp16 = mbr_mod.worst_case_bytes((128, 1024, 3), (128, 1024, 3), (1024, 128, 3), False, 512, True)
+    assert est_fp16 >= 512 * (128 * 2 + 1024 * 2 * 2), f"worst_case_bytes underestimated FP16 single expert: {est_fp16}"

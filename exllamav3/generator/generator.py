@@ -39,6 +39,9 @@ _NO_BATCH_READBACK = False
 # Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
 _DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
 
+# Variable-length packed prefill across heterogeneous-length prompts; EXL3_PACKED_PREFILL=0 disables
+_PACKED_PREFILL = os.environ.get("EXL3_PACKED_PREFILL", "1") != "0"
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
@@ -46,6 +49,8 @@ class Generator:
     sparse_head = None
     _sparse_flag = False
     _decode_hot = False
+    _packed_prefill_ok = False
+    _can_mix_mrope = False
 
     def __init__(
         self,
@@ -394,6 +399,8 @@ class Generator:
 
         # Defrag
         self.enable_defrag = enable_defrag
+        self._packed_prefill_ok = self._check_packed_prefill_support()
+        self._can_mix_mrope = self._check_mix_mrope_support()
 
         # Recurrent cache. A job's recurrent state is a PairedState over the target and draft sides;
         # both sides checkpoint together into this one pool (see PairedState)
@@ -1855,6 +1862,229 @@ class Generator:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
+    @staticmethod
+    def _iter_model_modules(m):
+        if hasattr(m, "__iter__"):
+            yield from m
+            return
+        for mod in getattr(m, "modules", ()):
+            if hasattr(mod, "__iter__"):
+                yield from mod
+            else:
+                yield mod
+
+
+    def _check_packed_prefill_support(self) -> bool:
+        if not _PACKED_PREFILL or getattr(self.model, "loaded_tp", False):
+            return False
+        if self.draft_model is not None and getattr(self.draft_model, "loaded_tp", False):
+            return False
+        # Models whose prepare_inputs synthesizes row-indexed non_causal_spans (e.g. Gemma4 vision)
+        if type(self.model).__name__.startswith("Gemma4"):
+            return False
+        from ..modules import Attention, GatedDeltaNet, PLELayer
+        unsupported = {"ShortConv", "Mamba2", "AttnResidual", "DSV4Attention", "MLAAttention"}
+        models = [self.model] + ([self.draft_model] if self.draft_model is not None else [])
+        for m in models:
+            for mod in self._iter_model_modules(m):
+                if type(mod).__name__ in unsupported:
+                    return False
+                if isinstance(mod, Attention):
+                    if (
+                        mod.k_conv is not None
+                        or mod.v_conv is not None
+                        or mod.rel_bias is not None
+                        or getattr(mod, "sink_proj", None) is not None
+                    ):
+                        return False
+                elif isinstance(mod, PLELayer):
+                    if getattr(mod, "stub", False) or getattr(mod, "tp_owner", None) is not None:
+                        return False
+                elif getattr(mod, "attn", None) is not None:
+                    attn = mod.attn
+                    if not isinstance(attn, (Attention, GatedDeltaNet)):
+                        return False
+        return True
+
+
+    def _check_mix_mrope_support(self) -> bool:
+        if not self._packed_prefill_ok:
+            return False
+        g_rope = getattr(self.model, "g_rope", None)
+        if g_rope is None or getattr(g_rope, "inv_freq", None) is None:
+            return False
+        g_inv = g_rope.inv_freq.detach().to("cpu", torch.float32)
+        from ..modules import Attention
+        for mod in self._iter_model_modules(self.model):
+            if isinstance(mod, Attention) and getattr(mod, "rope", None) is not None:
+                a_inv = getattr(mod.rope, "inv_freq", None)
+                if a_inv is None or not torch.equal(a_inv.detach().to("cpu", torch.float32), g_inv):
+                    return False
+        return True
+
+
+    @staticmethod
+    def _disable_write_page_revert(batch_items: list[tuple]):
+        # Clear can_revert on physical KV pages about to be written before launching target/draft
+        # forwards so a mid-batch failure cannot let sub_ref() resurrect stale hashes over dirty KV.
+        for job, start, end, _ in batch_items:
+            if end <= start:
+                continue
+            pages = getattr(job.sequences[0], "allocated_pages", None)
+            if not pages:
+                continue
+            p0 = start // PAGE_SIZE
+            p1 = min((end - 1) // PAGE_SIZE + 1, len(pages))
+            for i in range(p0, p1):
+                pages[i].can_revert = False
+
+
+    @staticmethod
+    def _collect_indexed_embeddings(batch_items: list[tuple]):
+        seen = set()
+        out = []
+        for job, _, _, _ in batch_items:
+            if job.embeddings:
+                for e in job.embeddings:
+                    eid = id(e)
+                    if eid not in seen:
+                        seen.add(eid)
+                        out.append(e)
+        return out or None
+
+
+    def _run_packed_prefill_batch(self, batch_items: list[tuple], results: list):
+        """
+        Execute one variable-length packed prefill pass (bsz=1, seqlen=sum(L_i)) for compatible
+        single-sequence jobs with disjoint physical KV write pages. All weight-heavy projections
+        (MoE, QKV/O, GDN linear projections, GatedResidual) share a single forward pass while
+        per-sequence cache/recurrent ops slice by `packed_prefill` offsets.
+        """
+        bsz = len(batch_items)
+        now = time.time()
+        for job, _, _, _ in batch_items:
+            if job.time_first_prefill is None:
+                job.time_first_prefill = now
+        seqs = [job.sequences[0] for job, _, _, _ in batch_items]
+        starts = [start for _, start, _, _ in batch_items]
+        offsets_list = [0]
+        id_slices = []
+        pos_1d_parts = []
+        for (_, start, end, _), seq in zip(batch_items, seqs):
+            id_slices.append(seq.sequence_ids.torch_slice(start, end))
+            pos_1d_parts.append(torch.arange(start, end, dtype = torch.int32))
+            offsets_list.append(offsets_list[-1] + (end - start))
+        offsets = tuple(offsets_list)
+        total_len = offsets[-1]
+        batch_ids = torch.cat(id_slices, dim = 1)
+        pos_ids_1d = torch.cat(pos_1d_parts, dim = 0).unsqueeze(0)
+
+        max_pages = max(seq.block_index_tensor.shape[1] for seq in seqs)
+        block_table = torch.zeros((bsz, max_pages), dtype = torch.int32)
+        for i, seq in enumerate(seqs):
+            n = seq.block_index_tensor.shape[1]
+            block_table[i, :n].copy_(seq.block_index_tensor[0])
+
+        cache_seqlens = torch.tensor(starts, dtype = torch.int32)
+
+        first_rs = batch_items[0][0].recurrent_state
+        rec_states = (
+            [job.recurrent_state.target for job, _, _, _ in batch_items]
+            if first_rs is not None and first_rs.target is not None
+            else None
+        )
+
+        indexed_embeddings = self._collect_indexed_embeddings(batch_items)
+
+        has_mrope = any(job.alt_rope_freqs is not None for job, _, _, _ in batch_items)
+        if has_mrope:
+            base_inv = self.model.g_rope.inv_freq.detach().to("cpu", torch.float32) if self._can_mix_mrope else None
+            freq_parts = []
+            for job, start, end, _ in batch_items:
+                if job.alt_rope_freqs is not None:
+                    freqs = job.alt_rope_freqs[0] if job.alt_rope_freqs.dim() == 3 else job.alt_rope_freqs
+                    freq_parts.append(freqs[start:end])
+                else:
+                    assert base_inv is not None
+                    freq_parts.append(
+                        torch.arange(start, end, dtype = torch.float32)[:, None] * base_inv[None, :]
+                    )
+            inv_freq = torch.cat(freq_parts, dim = 0).unsqueeze(0).contiguous()
+            position_ids = torch.arange(total_len, dtype = torch.int32).unsqueeze(0)
+        else:
+            inv_freq = None
+            position_ids = pos_ids_1d
+
+        params = {
+            "attn_mode": "flash_attn",
+            "block_table": block_table,
+            "cache": self.cache,
+            "cache_seqlens": cache_seqlens,
+            "position_ids": position_ids,
+            "packed_prefill": offsets,
+            "recurrent_states": rec_states,
+            "indexed_embeddings": indexed_embeddings,
+            "inv_freq": inv_freq,
+        }
+        if self.prev_ids:
+            params["prev_ids"] = prev_ids(seqs, starts, self.prev_ids)
+
+        dm = self.draft_model
+        if dm:
+            params.update(dm.draft_verifier_params)
+        reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
+        to_output = reads_norm or (self.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache")))
+        if to_output:
+            params["last_tokens_only"] = 1
+
+        self._disable_write_page_revert(batch_items)
+        if to_output:
+            self.model.forward(input_ids = batch_ids, params = params)
+        else:
+            self.model.prefill(input_ids = batch_ids, params = params)
+
+        if dm:
+            if self.mtp_draft:
+                target_hidden = params.get("export_states")[-1]
+                aux_states = params["export_states"][:-1]
+                shifted_parts = []
+                for i, ((job, _, _, _), seq) in enumerate(zip(batch_items, seqs)):
+                    s0, s1 = offsets[i], offsets[i + 1]
+                    job.mtp_last_aux = [s[:, s1 - 1:s1].clone() for s in aux_states]
+                    ch = seq.mtp_carry_hidden
+                    if ch is None:
+                        ch = torch.zeros_like(target_hidden[:, :1, :])
+                    shifted_parts.append(torch.cat((ch, target_hidden[:, s0:s1 - 1, :]), dim = 1))
+                    seq.mtp_carry_hidden = target_hidden[:, s1 - 1:s1, :].clone()
+                    job.mtp_last_hidden = seq.mtp_carry_hidden
+                shifted_hidden = torch.cat(shifted_parts, dim = 1)
+            else:
+                shifted_hidden = None
+
+            draft_rec = (
+                [job.recurrent_state.draft for job, _, _, _ in batch_items]
+                if first_rs is not None and first_rs.draft is not None
+                else None
+            )
+            dm.prefill(
+                input_ids = batch_ids,
+                params = {
+                    "target_hidden": shifted_hidden,
+                    "attn_mode": "flash_attn",
+                    "block_table": block_table,
+                    "cache": self.draft_cache,
+                    "cache_seqlens": cache_seqlens,
+                    "position_ids": pos_ids_1d,
+                    "packed_prefill": offsets,
+                    "indexed_embeddings": indexed_embeddings if self.mtp_draft else None,
+                    "recurrent_states": draft_rec,
+                },
+            )
+
+        for job, start, end, rec_last in batch_items:
+            job.finish_prefill_chunk(start, end, rec_last, results)
+
+
     def _run_prefill_batch(self, batch_items: list[tuple], results: list):
         """
         Execute one batched prefill forward pass (bsz >= 2, shared seqlen) for single-sequence
@@ -1887,9 +2117,7 @@ class Generator:
             else None
         )
 
-        indexed_embeddings = [
-            e for job, _, _, _ in batch_items if job.embeddings for e in job.embeddings
-        ] or None
+        indexed_embeddings = self._collect_indexed_embeddings(batch_items)
 
         if batch_items[0][0].alt_rope_freqs is not None:
             max_end = max(end for _, _, end, _ in batch_items)
@@ -1921,6 +2149,7 @@ class Generator:
         if to_output:
             params["last_tokens_only"] = 1
 
+        self._disable_write_page_revert(batch_items)
         if to_output:
             self.model.forward(input_ids = batch_ids, params = params)
         else:
@@ -2016,12 +2245,83 @@ class Generator:
                     return False
                 return True
 
-            # Pass 1: exact equal-length batch (covers full prompts and unaligned final tails) with
-            # compatible RoPE/recurrent modes and disjoint physical KV write pages.
+            def _emb_deepstack_sig(embs) -> tuple[bool, int | None]:
+                # Returns (consistent, layer_count_or_None) for a job's embeddings.
+                sig = None
+                has_sig = False
+                for e in embs:
+                    ds = getattr(e, "deepstack_embeddings", None)
+                    e_sig = None if ds is None else len(ds)
+                    if not has_sig:
+                        sig = e_sig
+                        has_sig = True
+                    elif e_sig != sig:
+                        return False, None
+                return True, sig
+
+            def _emb_compatible_and_merge(has_sig: bool, sig: int | None, by_id: dict, c_job) -> tuple[bool, bool, int | None]:
+                c_embs = getattr(c_job, "embeddings", None) or ()
+                if not c_embs:
+                    return True, has_sig, sig
+                c_ok, c_sig = _emb_deepstack_sig(c_embs)
+                if not c_ok:
+                    return False, has_sig, sig
+                if has_sig and c_sig != sig:
+                    return False, has_sig, sig
+                new_entries = {}
+                for e in c_embs:
+                    eid = id(e)
+                    if eid in by_id or eid in new_entries:
+                        continue
+                    lo, hi = e.first_index, e.first_index + e.mm_length
+                    if any(lo < ohi and olo < hi for olo, ohi in by_id.values()):
+                        return False, has_sig, sig
+                    if any(lo < ohi and olo < hi for olo, ohi in new_entries.values()):
+                        return False, has_sig, sig
+                    new_entries[eid] = (lo, hi)
+                by_id.update(new_entries)
+                return True, True, c_sig
+
+            # Pass 1: variable-length packed batch (when supported) or exact equal-length batch.
+            # Packing packs heterogeneous-length jobs up to `budget` into a single (1, sum(L)) forward
+            # pass; if all packed jobs happen to have equal length and matching RoPE mode, it falls
+            # onto the rectangular batch path to avoid per-segment attention launches.
             group = [lead]
             batch_step = lead_rem
-            if lead_rem * 2 <= budget and len(plans) >= 2:
+            use_packed = False
+            lead_emb_by_id = {}
+            lead_emb_ok, lead_has_emb, lead_emb_sig = _emb_compatible_and_merge(False, None, lead_emb_by_id, lead_job)
+            if self._packed_prefill_ok and lead_emb_ok and len(plans) >= 2:
                 claimed_pages = _write_pages(lead_job, lead_s, lead_e)
+                packed_tok = lead_rem
+                has_emb, emb_sig, emb_by_id = lead_has_emb, lead_emb_sig, dict(lead_emb_by_id)
+                for cand in plans[1:]:
+                    if len(group) >= self.max_batch_size:
+                        break
+                    c_job, c_s, c_e, c_rl, c_rem = cand
+                    c_rs = c_job.recurrent_state is not None and c_job.recurrent_state.target is not None
+                    if c_rs != lead_rs:
+                        continue
+                    if not self._can_mix_mrope and (c_job.alt_rope_freqs is not None) != lead_mrope:
+                        continue
+                    if packed_tok + c_rem > budget:
+                        continue
+                    cand_pages = _write_pages(c_job, c_s, c_e)
+                    if claimed_pages and (cand_pages & claimed_pages):
+                        continue
+                    emb_ok, has_emb, emb_sig = _emb_compatible_and_merge(has_emb, emb_sig, emb_by_id, c_job)
+                    if not emb_ok:
+                        continue
+                    claimed_pages |= cand_pages
+                    group.append(cand)
+                    packed_tok += c_rem
+                if len(group) >= 2:
+                    same_len = all(c[4] == lead_rem for c in group)
+                    same_mrope = all((c[0].alt_rope_freqs is not None) == lead_mrope for c in group)
+                    use_packed = not (same_len and same_mrope)
+            elif lead_emb_ok and lead_rem * 2 <= budget and len(plans) >= 2:
+                claimed_pages = _write_pages(lead_job, lead_s, lead_e)
+                has_emb, emb_sig, emb_by_id = lead_has_emb, lead_emb_sig, dict(lead_emb_by_id)
                 for cand in plans[1:]:
                     if len(group) >= self.max_batch_size:
                         break
@@ -2033,6 +2333,9 @@ class Generator:
                     cand_pages = _write_pages(c_job, c_s, c_e)
                     if claimed_pages and (cand_pages & claimed_pages):
                         continue
+                    emb_ok, has_emb, emb_sig = _emb_compatible_and_merge(has_emb, emb_sig, emb_by_id, c_job)
+                    if not emb_ok:
+                        continue
                     claimed_pages |= cand_pages
                     group.append(cand)
 
@@ -2042,6 +2345,7 @@ class Generator:
             # split because prefix-chunking them leaves distinct tails and increases total passes.
             if (
                 len(group) < 2
+                and lead_emb_ok
                 and len(plans) >= 2
                 and lead_rem >= PAGE_SIZE
                 and (lead_s % PAGE_SIZE) == 0
@@ -2064,6 +2368,7 @@ class Generator:
                 best_tok = lead_rem
                 cur = [lead]
                 cur_min_rem = lead_rem
+                has_emb, emb_sig, emb_by_id = lead_has_emb, lead_emb_sig, dict(lead_emb_by_id)
                 for cand in cands:
                     if len(cur) >= self.max_batch_size:
                         break
@@ -2074,6 +2379,9 @@ class Generator:
                         break
                     cand_pages = _write_pages(c_job, c_s, c_s + step)
                     if cand_pages and any(_write_pages(j, s, s + step) & cand_pages for j, s, _, _, _ in cur):
+                        continue
+                    emb_ok, has_emb, emb_sig = _emb_compatible_and_merge(has_emb, emb_sig, emb_by_id, c_job)
+                    if not emb_ok:
                         continue
                     cur.append(cand)
                     cur_min_rem = next_min
@@ -2087,15 +2395,23 @@ class Generator:
                     batch_step = best_step
 
             if len(group) >= 2:
-                batch_items = [
-                    (j, s, s + batch_step, rl if (s + batch_step) == e else False)
-                    for j, s, e, rl, _ in group
-                ]
-                try:
-                    self._run_prefill_batch(batch_items, results)
-                except Exception as e:
-                    for j, _, _, _ in batch_items:
-                        self.reap_failed_job(j, e, results)
+                if use_packed:
+                    batch_items = [(j, s, e, rl) for j, s, e, rl, _ in group]
+                    try:
+                        self._run_packed_prefill_batch(batch_items, results)
+                    except Exception as e:
+                        for j, _, _, _ in batch_items:
+                            self.reap_failed_job(j, e, results)
+                else:
+                    batch_items = [
+                        (j, s, s + batch_step, rl if (s + batch_step) == e else False)
+                        for j, s, e, rl, _ in group
+                    ]
+                    try:
+                        self._run_prefill_batch(batch_items, results)
+                    except Exception as e:
+                        for j, _, _, _ in batch_items:
+                            self.reap_failed_job(j, e, results)
                 done_ids = {id(p[0]) for p in group}
                 if one_batch:
                     break

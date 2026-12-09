@@ -64,7 +64,10 @@ class Module(ABC):
         if len(self.modules) == 0: return True
         return all(module.can_defer_load() for module in self.modules)
 
-    def load(self, device: torch.Device, **kwargs):
+    def load(self, device: torch.device | str | int, **kwargs):
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
         for module in self.modules:
             # Placed ahead of the parent, on the split's attention device (Model.load attn_device)

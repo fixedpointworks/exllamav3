@@ -490,6 +490,49 @@ def test_plan_prefill_chunk_multimodal_recurrent_prefix_checkpointing():
     assert make_mm_job(1394, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 3, caps = {"mm_exact_chunks": True}).plan_prefill_chunk(None) == (PAGE_SIZE, 1394, False)
 
 
+def test_plan_prefill_chunk_text_proven_recurrent_checkpointing(monkeypatch):
+    import exllamav3.generator.job as job_mod
+
+    def make_text_job(seqlen, kv_pos, kv_prefix_pages):
+        n_pages = (seqlen + PAGE_SIZE - 1) // PAGE_SIZE
+        pages = [
+            SimpleNamespace(kv_position = PAGE_SIZE if i < kv_prefix_pages else 0, can_revert = True)
+            for i in range(n_pages)
+        ]
+        seq = SimpleNamespace(
+            prefill_complete = False,
+            kv_position = kv_pos,
+            sequence_ids = range(seqlen + 1),
+            allocated_pages = pages,
+            kv_prefix_pages = kv_prefix_pages,
+        )
+        job = Job.__new__(Job)
+        job.sequences = [seq]
+        job.recurrent_state = SimpleNamespace(position = kv_pos)
+        job.generator = SimpleNamespace(max_chunk_size = 4096, recurrent_cache = object())
+        job.cached_pages = kv_pos // PAGE_SIZE
+        job.time_first_prefill = None
+        job.embeddings = []
+        job.alt_rope_freqs = None
+        return job
+
+    # Default (proven_cp=False): text prompts split at the last full page for multi-turn chat.
+    monkeypatch.setattr(job_mod, "_RECURRENT_PROVEN_CP", False)
+    assert make_text_job(650, 0, kv_prefix_pages = 0).plan_prefill_chunk(None) == (0, 2 * PAGE_SIZE, True)
+
+    # Proven-CP enabled: uncached text prompt runs in one pass without splitting its unique tail.
+    monkeypatch.setattr(job_mod, "_RECURRENT_PROVEN_CP", True)
+    assert make_text_job(650, 0, kv_prefix_pages = 0).plan_prefill_chunk(None) == (0, 650, False)
+    # Second request matching 1 KV page promotes that proven prefix to a recurrent checkpoint.
+    assert make_text_job(650, 0, kv_prefix_pages = 1).plan_prefill_chunk(None) == (0, PAGE_SIZE, True)
+    # Subsequent requests resuming at that checkpoint run the remaining tail in one pass.
+    assert make_text_job(650, PAGE_SIZE, kv_prefix_pages = 1).plan_prefill_chunk(None) == (PAGE_SIZE, 650, False)
+    # Exact page-aligned prompt still checkpoints for free (zero extra pass).
+    assert make_text_job(2 * PAGE_SIZE, 0, kv_prefix_pages = 0).plan_prefill_chunk(None) == (0, 2 * PAGE_SIZE, True)
+    # Clamped if kv_prefix_pages exceeds full pages in seqlen.
+    assert make_text_job(2 * PAGE_SIZE - 1, 0, kv_prefix_pages = 2).plan_prefill_chunk(None) == (0, PAGE_SIZE, True)
+
+
 def test_checkpoint_tail_continuation_respects_shared_chunk_budget():
     class SplitStubJob(BatchStubJob):
         def plan_prefill_chunk(self, chunk_size = None):

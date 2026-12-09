@@ -1209,6 +1209,7 @@ class Attention(Module):
         # sparse attention once some query position exceeds the threshold below which dense
         # attention is exactly equivalent (top-k cannot exclude anything); when BC declines,
         # the eager fallback does both
+        packed = params.get("packed_prefill")
         qsa_sparse = False
         qsa_q_idx = None
         qsa_layer = None
@@ -1217,11 +1218,13 @@ class Attention(Module):
             from ..cache import CacheLayer as _CL
             qsa_layer = cache if isinstance(cache, _CL) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
             qsa_seqlens_cpu = get_for_device(params, "cache_seqlens", "cpu")
-            qsa_sparse = int(qsa_seqlens_cpu.max().item()) + seqlen > self.qsa_indexer.sparse_threshold()
+            if packed is None:
+                qsa_sparse = int(qsa_seqlens_cpu.max().item()) + seqlen > self.qsa_indexer.sparse_threshold()
 
         # Graph-captured C++ path for the whole decode attention block (causality is baked
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
+            packed is None and
             _bc_attn_enable and non_causal_spans is None and
             _bc_slot_ok(bsz, seqlen)
         ):
@@ -1235,6 +1238,7 @@ class Attention(Module):
         # flat above the sub-chunk size with identical causal attention FLOPs and KV traffic.
         sub = _attn_sub_chunk
         if (
+            packed is None and
             sub > 0 and bsz * seqlen > sub and seqlen > 1 and
             causal and non_causal_spans is None and
             self.k_conv is None and self.v_conv is None and
@@ -1372,7 +1376,64 @@ class Attention(Module):
             _sim_kvq_inplace(k, simulate_kv_quant[0], sq_ca)
             _sim_kvq_inplace(v, simulate_kv_quant[1], sq_ca)
 
-        if qsa_sparse:
+        packed = params.get("packed_prefill")
+        if packed is not None:
+            assert bsz == 1, "Attention packed_prefill requires bsz=1"
+            assert non_causal_spans is None, "Attention packed_prefill does not support non_causal_spans"
+            assert sinks is None or sinks.dim() == 1, "Attention packed_prefill does not support per-query sinks"
+            cs_host = params.get("cache_seqlens")
+            has_host_cs = isinstance(cs_host, torch.Tensor) and cs_host.device.type == "cpu" and cs_host.numel()
+            seg_outs = []
+            for seg_i, (s0, s1) in enumerate(zip(packed[:-1], packed[1:])):
+                seg_len = s1 - s0
+                q_s = q[:, s0:s1].contiguous()
+                k_s = k[:, s0:s1].contiguous()
+                v_s = v[:, s0:s1].contiguous()
+                bt_s = block_table[seg_i:seg_i + 1]
+                cs_s = cache_seqlens[seg_i:seg_i + 1]
+                if qsa_layer is not None:
+                    seg_qsa_cs_cpu = qsa_seqlens_cpu[seg_i:seg_i + 1]
+                    seg_sparse = int(seg_qsa_cs_cpu.item()) + seg_len > self.qsa_indexer.sparse_threshold()
+                else:
+                    seg_qsa_cs_cpu = None
+                    seg_sparse = False
+                if seg_sparse:
+                    qsa_layer.update_kv_direct(cs_s, bt_s, k_s, v_s, seg_len)
+                    o_s = self.qsa_indexer.sparse_attend(
+                        qsa_layer, self, q_s, qsa_q_idx[:, s0:s1].contiguous(), bt_s, seg_qsa_cs_cpu
+                    )
+                else:
+                    seg_past = int(cs_host[seg_i]) if has_host_cs else (
+                        int(seg_qsa_cs_cpu.item()) if seg_qsa_cs_cpu is not None else None
+                    )
+                    seg_staging = (
+                        -(-(self.qsa_indexer.sparse_threshold() + seg_len) // PAGE_SIZE)
+                        if self.qsa_indexer is not None else None
+                    )
+                    o_s = attn_dispatch(
+                        q = q_s,
+                        k = k_s,
+                        v = v_s,
+                        cache = cache,
+                        cache_idx = self.layer_idx,
+                        cache_instance = params.get("layer_instance"),
+                        block_table = bt_s,
+                        cache_seqlens = cs_s,
+                        causal = causal,
+                        sm_scale = self.sm_scale,
+                        window_size = self.sliding_window,
+                        window_right = self.window_right,
+                        softcap = self.logit_softcapping,
+                        non_causal_spans = non_causal_spans,
+                        sinks = sinks,
+                        rel_bias = rel_bias,
+                        dispatch_cache = self.dispatch_cache,
+                        max_kv_len = seg_past,
+                        staging_pages = seg_staging,
+                    )
+                seg_outs.append(o_s)
+            o = seg_outs[0] if len(seg_outs) == 1 else torch.cat(seg_outs, dim = 1)
+        elif qsa_sparse:
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
         else:

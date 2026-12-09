@@ -507,3 +507,39 @@ def test_load_exl3_projections(device, tmp_path, deferred):
             m_cpu.unload()
     finally:
         config.stc.close()
+
+
+def test_string_device_load_preserves_hc_pending(device):
+    # Loading with a string device spec ("cuda:0" or bare "cuda") must normalize self.device to a concrete
+    # torch.device so prepare_for_device does not spuriously flush hc_pending on the same GPU.
+    from exllamav3.modules.transformer import TransformerBlock
+    with torch.cuda.device(device):
+        for spec in (f"cuda:{device.index}", "cuda"):
+            blk = TransformerBlock(config = None, key = "blk", layer_idx = 0)
+            blk.load(spec)
+            assert blk.device == device and isinstance(blk.device, torch.device)
+            x = torch.zeros(1, 64, 4, 256, device = device, dtype = torch.float)
+            y = torch.ones(1, 64, 256, device = device, dtype = torch.float)
+            p = torch.ones(1, 64, 4, device = device, dtype = torch.float)
+            params = {"hc_pending": (x, y, p, None)}
+            out = blk.prepare_for_device(x, params)
+            assert out is x
+            assert "hc_pending" in params
+            assert x.abs().max().item() == 0.0
+
+
+@pytest.mark.cuda_only
+def test_triton_rescale_is_row_independent(device):
+    # A massive activation in row 16 must not rescale row 0 (tmax=640 < 1024 threshold) when BM=32:
+    # row 0's output must be bit-identical whether row 16 is normal or massive.
+    m = make_site(device, 256, 128, True, seed = 41)
+    m.w_h.fill_(1.0)
+    torch.manual_seed(42)
+    R = 512  # hits r_bucket=1 (BM=32, BK=32)
+    x_a = torch.randn(1, R, 4, 256, device = device)
+    x_a[0, 0, 0, :32] = 640.0
+    x_b = x_a.clone()
+    x_b[0, 16, 0, :32] = 2048.0
+    p_a, m_a = m._mix(x_a)
+    p_b, m_b = m._mix(x_b)
+    assert torch.equal(p_a[0], p_b[0]) and torch.equal(m_a[0], m_b[0])

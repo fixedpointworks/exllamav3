@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import torch
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -16,6 +17,8 @@ from ..util.tensor import SeqTensor
 from ..tokenizer import MMEmbedding
 from functools import lru_cache, partial
 from ..util import profile_opt
+
+_RECURRENT_PROVEN_CP = os.environ.get("EXL3_RECURRENT_PROVEN_CP", "0") != "0"
 
 
 class NonFiniteLogits(RuntimeError):
@@ -1608,11 +1611,7 @@ class Job:
             #   a reference sheet or example image). Unique post-image tail pages are still not split.
             recurrent_last_page = False
             if self.generator.recurrent_cache is not None:
-                if not self.embeddings:
-                    seqlen = len(seq.sequence_ids) - 1
-                    cp_target = seqlen // PAGE_SIZE * PAGE_SIZE
-                else:
-                    cp_target = self._mm_checkpoint_pos(seq)
+                cp_target = self._checkpoint_target(seq)
                 if prefill_start < cp_target <= prefill_end:
                     prefill_end = cp_target
                     recurrent_last_page = True
@@ -1855,11 +1854,7 @@ class Job:
 
         recurrent_last_page = False
         if self.generator.recurrent_cache is not None:
-            if not self.embeddings:
-                seqlen = len(seq.sequence_ids) - 1
-                cp_target = seqlen // PAGE_SIZE * PAGE_SIZE
-            else:
-                cp_target = self._mm_checkpoint_pos(seq)
+            cp_target = self._checkpoint_target(seq)
             if prefill_start < cp_target <= prefill_end:
                 prefill_end = cp_target
                 recurrent_last_page = True
@@ -2078,6 +2073,16 @@ class Job:
                     self.held_text += id_to_piece[tid]
                 self.held_tokens.append(torch.tensor([self._prefill_forced_prefix], dtype = torch.long))
                 self.new_tokens += len(self._prefill_forced_prefix)
+
+
+    def _checkpoint_target(self, seq) -> int:
+        if not self.embeddings:
+            seqlen = len(seq.sequence_ids) - 1
+            last_full = seqlen // PAGE_SIZE * PAGE_SIZE
+            if _RECURRENT_PROVEN_CP and seqlen % PAGE_SIZE != 0:
+                return min(getattr(seq, "kv_prefix_pages", 0) * PAGE_SIZE, last_full)
+            return last_full
+        return self._mm_checkpoint_pos(seq)
 
 
     def _mm_checkpoint_pos(self, seq) -> int:

@@ -42,6 +42,8 @@ RECON_MB = max(1, int(os.environ.get("EXL3_MOE_RECON_MB", 256)))
 RECON_FOLDED = os.environ.get("EXL3_MOE_RECON_FOLDED", "1") != "0"
 # INT8 Tensor-Core ragged MoE BatchRecon (CUDA sm_80+, BM=64): default ON when eligible
 RECON_INT8 = os.environ.get("EXL3_MOE_RECON_INT8", "1") != "0"
+# Online-trellis-decoded INT8 ragged MoE GEMM (BM=32/64, zero reconstruct_int8_batch / w_scratch): default ON
+RECON_FUSED_I8 = os.environ.get("EXL3_MOE_RECON_FUSED_I8", "1") != "0"
 # Row threshold below which experts stay on fused exl3_moe when INT8 ragged BatchRecon is active
 RECON_INT8_MIN_ROWS = max(0, int(os.environ.get("EXL3_MOE_RECON_INT8_MIN_ROWS", 48)))
 # Max activation width covered by float SMEM in had_r_128_quant_int8_moe_rows / act_mul_had_r_128_quant_int8_ragged
@@ -191,26 +193,57 @@ def worst_case_bytes(dims_g, dims_u, dims_d, interm_fp32: bool, assignments: int
     """Upper bound on one group's per-call temporaries (weight slabs, gathered input,
     gate / up slabs, activation, and the fp32 down slab unless it lands in the caller's slot
     scratch) for `assignments` routed rows in total: the autosplit loader's worst-case
-    measure. Group rows are bounded by the batch cap, the row cap and the padding budget.
-    Depends on the projection shapes only, so the TP allocator can take it before load"""
+    measure. Computes the peak across FP16, legacy INT8 (with weight scratch), and online-decoded
+    INT8 (zero weight scratch, higher batch cap) paths and returns their maximum."""
     ku, nu = dims_u[0], dims_u[1]
     kd, nd = dims_d[0], dims_d[1]
     kg, ng = (dims_g[0], dims_g[1]) if dims_g else (0, 0)
-    cap = batch_cap(dims_g, dims_u, dims_d)
-    per_i8 = max(kg * ng, kd * nd, ku * nu)
-    cap_i8 = max(1, min(RECON_BATCH_I8, (RECON_MB << 20) // per_i8)) if RECON_INT8 and per_i8 > 0 else 0
-    w_bytes = max(2 * cap * (max(kg * ng, kd * nd) + ku * nu), cap_i8 * per_i8)
     cmax = min(max_group_rows(dims_u, dims_d), assignments)
-    rows = min(max(cap, cap_i8) * cmax, RECON_ROWS, int(assignments * PAD_MAX) + cmax)
-    total = w_bytes                                                  # weight scratch (fp16 or int8)
-    total += rows * ku * 2                                           # gathered input (or dual int8 xq_g + xq_u)
     idt = 4 if interm_fp32 else 2
-    total += rows * nu * idt * (2 if dims_g else 1)                  # u (+ g)
-    if interm_fp32:
-        total += rows * nu * 2                                       # fp16 activation
-    if not slot_mode:
-        total += rows * nd * 4                                       # down slab
-    return total
+
+    single_max = assignments if (RECON_MAX_ROWS <= 0 and RECON_TILES <= 0) else cmax
+
+    # FP16 BatchRecon peak (include extra xh slab of width max(ku, kd) when unfolded, and single oversized ragged expert)
+    def fp16_peak(rows: int, w_bytes: int) -> int:
+        total = w_bytes + rows * ku * 2 + rows * nu * idt * (2 if dims_g else 1)
+        if not RECON_FOLDED:
+            total += rows * max(ku, kd) * 2
+        if interm_fp32:
+            total += rows * nu * 2
+        if not slot_mode:
+            total += rows * nd * 4
+        return total
+
+    cap_fp16 = batch_cap(dims_g, dims_u, dims_d)
+    per_fp16 = 2 * (max(kg * ng, kd * nd) + ku * nu)
+    rows_fp16 = min(cap_fp16 * cmax, RECON_ROWS, int(assignments * PAD_MAX) + cmax)
+    total_fp16 = max(fp16_peak(rows_fp16, cap_fp16 * per_fp16), fp16_peak(single_max, per_fp16))
+
+    if not (RECON_INT8 and dims_g is not None):
+        return total_fp16
+
+    def int8_peak(rows: int, w_bytes: int) -> int:
+        # Peak live buffers during _run_group_int8_ragged:
+        #   stage 1 (u + g): xq_g + xq_u + rs_g + rs_u + u + g + w_bytes
+        #   stage 2 (act_mul): g + u + xq_d + rs_d + w_bytes
+        #   stage 3 (down): xq_d + rs_d + d (if not slot_mode) + w_bytes
+        #   stage 4 (non-slot scatter, after freeing xq_d/rs_d/w_scratch): d + src + tok + weights
+        stage_gu = w_bytes + rows * (kg + ku + 8) + rows * (nu + ng) * idt
+        stage_act = w_bytes + rows * (ng + nu) * idt + rows * (kd + 4)
+        stage_down = w_bytes + rows * (kd + 4) + (0 if slot_mode else rows * nd * 4)
+        stage_scatter = 0 if slot_mode else rows * (nd * 4 + 24)
+        return max(stage_gu, stage_act, stage_down, stage_scatter)
+
+    per_i8 = max(kg * ng, kd * nd, ku * nu)
+    cap_legacy = max(1, min(RECON_BATCH_I8, (RECON_MB << 20) // per_i8)) if per_i8 > 0 else 1
+    rows_legacy = min(cap_legacy * cmax, RECON_ROWS, assignments)
+    total_legacy = max(int8_peak(rows_legacy, cap_legacy * per_i8), int8_peak(single_max, per_i8))
+    if RECON_FUSED_I8:
+        rows_online = min(RECON_BATCH_I8 * cmax, RECON_ROWS, assignments)
+        total_online = max(int8_peak(rows_online, 0), int8_peak(single_max, 0))
+    else:
+        total_online = 0
+    return max(total_fp16, total_legacy, total_online)
 
 
 class BatchReconLayer:
@@ -249,10 +282,17 @@ class BatchReconLayer:
             (int8 is not False) and (ragged is None or bool(ragged)) and
             _int8_ragged_eligible(device, dims_g, dims_u, dims_d, cb_g, cb_u, cb_d, act)
         )
+        self.int8_fused_online = (
+            self.int8_ragged and RECON_FUSED_I8 and getattr(ext, "HAS_EXL3_IGEMM_RAGGED", False) and
+            dims_g[2] <= 5 and dims_u[2] <= 5 and dims_d[2] <= 5
+        )
+        self._per_i8_bytes = 0
+        self._legacy_i8_cap = 0
         if self.int8_ragged:
             self.ragged = True
-            per_i8 = max(dims_g[0] * dims_g[1], dims_u[0] * dims_u[1], dims_d[0] * dims_d[1])
-            self.cap = max(1, min(RECON_BATCH_I8, (RECON_MB << 20) // per_i8))
+            self._per_i8_bytes = max(dims_g[0] * dims_g[1], dims_u[0] * dims_u[1], dims_d[0] * dims_d[1])
+            self._legacy_i8_cap = max(1, min(RECON_BATCH_I8, (RECON_MB << 20) // self._per_i8_bytes))
+            self.cap = RECON_BATCH_I8 if self.int8_fused_online else self._legacy_i8_cap
         else:
             # Ragged groups: a group's rows sit back to back, every expert with its own row count, and each
             # projection is one launch over all of them (ext.hgemm_ragged). Nothing is padded, so groups are
@@ -568,8 +608,8 @@ class BatchReconLayer:
 
 
     def _run_group_int8_ragged(self, y_ext, out_ext, tok_ext, w_ext, meta, ptrs, scale_ptrs, counts, out_slab):
-        """INT8 Tensor-Core ragged group: BM=64 igemm_had_ragged with fused Hadamard + dequant and
-        shared weight scratch (one active [B, N, K] int8 projection at a time)."""
+        """INT8 Tensor-Core ragged group: online-decoded BM=32/64 exl3_igemm_had_ragged when
+        eligible (zero weight scratch / reconstruct_int8_batch), else BM=64 igemm_had_ragged."""
         B, R = len(counts), sum(counts)
         dev = y_ext.device
         kg, ng, Kg = self.dims_g
@@ -583,15 +623,25 @@ class BatchReconLayer:
         np.cumsum(counts, out = offs_np[1:])
         seg_offsets = host_to_device(torch.from_numpy(offs_np), dev)
 
+        # Use online trellis decode unless a degenerate super-hot group (avg > 512 rows/expert, e.g. 1 expert x 4096)
+        # fits within the actual RECON_MB weight scratch budget, where decoding once amortizes over > 8 BM=64 tiles.
+        fused_online = self.int8_fused_online and not (
+            R > B * 512 and B * self._per_i8_bytes <= (RECON_MB << 20)
+        )
+        bm = 32 if (fused_online and max(counts) <= 32) else 64
         tiles_list = []
         row_acc = 0
         for e, c in enumerate(counts):
             r = 0
             while r < c:
-                tiles_list.append((row_acc + r, min(64, c - r), e, 0))
-                r += 64
+                tiles_list.append((row_acc + r, min(bm, c - r), e, 0))
+                r += bm
             row_acc += c
         tiles_d = host_to_device(torch.from_numpy(np.asarray(tiles_list, dtype = np.int32)), dev)
+
+        if fused_online:
+            def run_proj(xq, ptr, out, rs, svh_p, Kp, cb):
+                ext.exl3_igemm_had_ragged(xq, ptr, out, rs, svh_p, Kp, cb[0], cb[1], tiles_d, bm)
 
         xq_g = torch.empty((R, kg), dtype = torch.int8, device = dev)
         rs_g = torch.empty((R,), dtype = torch.float32, device = dev)
@@ -605,35 +655,61 @@ class BatchReconLayer:
         )
 
         idt = torch.float if self.interm_fp32 else torch.half
-        w_scratch = torch.empty(B * max(kg * ng, ku * nu, kd * nd), dtype = torch.int8, device = dev)
-        Wu = w_scratch[:B * nu * ku].view(B, nu, ku)
-        ws_u = ext.reconstruct_int8_batch(Wu, ptr_u.contiguous(), Ku, *self.cb_u)
-        u = torch.empty((R, nu), dtype = idt, device = dev)
-        ext.igemm_had_ragged(xq_u, Wu, u, rs_u, sp_u[1].contiguous(), ws_u, counts, tiles_d)
-        del xq_u, rs_u
+        if fused_online:
+            u = torch.empty((R, nu), dtype = idt, device = dev)
+            run_proj(xq_u, ptr_u.contiguous(), u, rs_u, sp_u[1].contiguous(), Ku, self.cb_u)
+            del xq_u, rs_u
 
-        Wg = w_scratch[:B * ng * kg].view(B, ng, kg)
-        ws_g = ext.reconstruct_int8_batch(Wg, ptr_g.contiguous(), Kg, *self.cb_g)
-        g = torch.empty((R, ng), dtype = idt, device = dev)
-        ext.igemm_had_ragged(xq_g, Wg, g, rs_g, sp_g[1].contiguous(), ws_g, counts, tiles_d)
-        del xq_g, rs_g
+            g = torch.empty((R, ng), dtype = idt, device = dev)
+            run_proj(xq_g, ptr_g.contiguous(), g, rs_g, sp_g[1].contiguous(), Kg, self.cb_g)
+            del xq_g, rs_g
 
-        xq_d = torch.empty((R, kd), dtype = torch.int8, device = dev)
-        rs_d = torch.empty((R,), dtype = torch.float32, device = dev)
-        ext.act_mul_had_r_128_quant_int8_ragged(
-            g, u, seg_offsets, sp_d[0].contiguous(), xq_d, rs_d,
-            self.int8_act_type, self.act_limit, 1.0,
-        )
-        del g, u
+            xq_d = torch.empty((R, kd), dtype = torch.int8, device = dev)
+            rs_d = torch.empty((R,), dtype = torch.float32, device = dev)
+            ext.act_mul_had_r_128_quant_int8_ragged(
+                g, u, seg_offsets, sp_d[0].contiguous(), xq_d, rs_d,
+                self.int8_act_type, self.act_limit, 1.0,
+            )
+            del g, u
 
-        Wd = w_scratch[:B * nd * kd].view(B, nd, kd)
-        ws_d = ext.reconstruct_int8_batch(Wd, ptr_d.contiguous(), Kd, *self.cb_d)
-        if out_slab is not None:
-            assert out_slab.shape == (R, nd), "slot scratch must match the group's rows and the down projection"
-            ext.igemm_had_ragged(xq_d, Wd, out_slab, rs_d, sp_d[1].contiguous(), ws_d, counts, tiles_d)
-            return
-        d = torch.empty((R, nd), dtype = torch.float, device = dev)
-        ext.igemm_had_ragged(xq_d, Wd, d, rs_d, sp_d[1].contiguous(), ws_d, counts, tiles_d)
+            if out_slab is not None:
+                assert out_slab.shape == (R, nd), "slot scratch must match the group's rows and the down projection"
+                run_proj(xq_d, ptr_d.contiguous(), out_slab, rs_d, sp_d[1].contiguous(), Kd, self.cb_d)
+                return
+            d = torch.empty((R, nd), dtype = torch.float, device = dev)
+            run_proj(xq_d, ptr_d.contiguous(), d, rs_d, sp_d[1].contiguous(), Kd, self.cb_d)
+            del xq_d, rs_d
+        else:
+            w_scratch = torch.empty(B * max(kg * ng, ku * nu, kd * nd), dtype = torch.int8, device = dev)
+            Wu = w_scratch[:B * nu * ku].view(B, nu, ku)
+            ws_u = ext.reconstruct_int8_batch(Wu, ptr_u.contiguous(), Ku, *self.cb_u)
+            u = torch.empty((R, nu), dtype = idt, device = dev)
+            ext.igemm_had_ragged(xq_u, Wu, u, rs_u, sp_u[1].contiguous(), ws_u, counts, tiles_d)
+            del xq_u, rs_u, Wu
+
+            Wg = w_scratch[:B * ng * kg].view(B, ng, kg)
+            ws_g = ext.reconstruct_int8_batch(Wg, ptr_g.contiguous(), Kg, *self.cb_g)
+            g = torch.empty((R, ng), dtype = idt, device = dev)
+            ext.igemm_had_ragged(xq_g, Wg, g, rs_g, sp_g[1].contiguous(), ws_g, counts, tiles_d)
+            del xq_g, rs_g, Wg
+
+            xq_d = torch.empty((R, kd), dtype = torch.int8, device = dev)
+            rs_d = torch.empty((R,), dtype = torch.float32, device = dev)
+            ext.act_mul_had_r_128_quant_int8_ragged(
+                g, u, seg_offsets, sp_d[0].contiguous(), xq_d, rs_d,
+                self.int8_act_type, self.act_limit, 1.0,
+            )
+            del g, u
+
+            Wd = w_scratch[:B * nd * kd].view(B, nd, kd)
+            ws_d = ext.reconstruct_int8_batch(Wd, ptr_d.contiguous(), Kd, *self.cb_d)
+            if out_slab is not None:
+                assert out_slab.shape == (R, nd), "slot scratch must match the group's rows and the down projection"
+                ext.igemm_had_ragged(xq_d, Wd, out_slab, rs_d, sp_d[1].contiguous(), ws_d, counts, tiles_d)
+                return
+            d = torch.empty((R, nd), dtype = torch.float, device = dev)
+            ext.igemm_had_ragged(xq_d, Wd, d, rs_d, sp_d[1].contiguous(), ws_d, counts, tiles_d)
+            del xq_d, rs_d, Wd, w_scratch
         cnt = meta[2]
         first = meta[1] - (torch.cumsum(cnt, 0) - cnt)
         src = torch.arange(R, device = dev) + torch.repeat_interleave(first, cnt, output_size = R)

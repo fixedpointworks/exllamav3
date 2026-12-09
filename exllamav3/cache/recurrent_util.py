@@ -85,6 +85,19 @@ def advance_recurrent_states(input_ids: torch.Tensor, params: dict, model):
     rs = params.get("recurrent_states")
     history = params.get("recurrent_history")
     if rs:
+        packed = params.get("packed_prefill")
+        if packed is not None:
+            assert not history, "packed_prefill does not support recurrent_history"
+            assert len(rs) == len(packed) - 1, \
+                f"packed_prefill segment count mismatch: {len(rs)} states vs {len(packed) - 1} segments"
+            for i, r in enumerate(rs):
+                r.position += packed[i + 1] - packed[i]
+                r.last_history = 0
+                if hasattr(r, "spec_row"):
+                    r.spec_row = None
+                    r.spec_shape = None
+                r.post_advance()
+            return
         bsz, seqlen = input_ids.shape
         assert len(rs) == bsz
         step = params.get("recurrent_spec_step") if history else None

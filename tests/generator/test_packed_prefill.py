@@ -1,0 +1,372 @@
+"""
+Variable-length packed prefill scheduling, recurrent state advancement, and mixed mRoPE/MTP packing.
+
+Runs on CPU without a GPU or full model.
+"""
+
+from types import SimpleNamespace
+import pytest
+import torch
+
+from exllamav3.cache.recurrent_util import advance_recurrent_states
+from exllamav3.constants import PAGE_SIZE
+from exllamav3.generator.generator import Generator
+
+pytestmark = pytest.mark.nogpu
+
+
+class StubSeqIds:
+    def __init__(self, tokens: list[int]):
+        self._t = torch.tensor([tokens], dtype = torch.long)
+
+    def __len__(self):
+        return self._t.shape[1]
+
+    def torch_slice(self, start: int, end: int):
+        return self._t[:, start:end]
+
+
+class StubRecurrentState:
+    def __init__(self, slot: int, position: int = 0):
+        self.slot = slot
+        self.position = position
+        self.last_history = 99
+        self.spec_row = 1
+        self.spec_shape = (1, 1, 1)
+        self.post_advances = 0
+
+    def post_advance(self):
+        self.post_advances += 1
+
+
+def make_plan_job(
+    start: int,
+    end: int,
+    pages: list[int],
+    *,
+    rec_last: bool = False,
+    mrope: bool = False,
+    recurrent: bool = True,
+    carry_hidden: torch.Tensor | None = None,
+):
+    alloc_pages = [SimpleNamespace(page_index = p) for p in pages]
+    seq = SimpleNamespace(
+        sequence_ids = StubSeqIds(list(range(100, 100 + end + 2))),
+        allocated_pages = alloc_pages,
+        block_index_tensor = torch.tensor([pages], dtype = torch.int32),
+        kv_position = start,
+        mtp_carry_hidden = carry_hidden,
+    )
+    rs = SimpleNamespace(target = StubRecurrentState(slot = pages[0], position = start), draft = None) if recurrent else None
+    alt_rope = (
+        torch.arange(end + 2, dtype = torch.float32)[:, None] * torch.tensor([[0.1, 0.2, 0.3, 0.4]])
+    ).unsqueeze(0) if mrope else None
+    finished = []
+    job = SimpleNamespace(
+        sequences = [seq],
+        recurrent_state = rs,
+        alt_rope_freqs = alt_rope,
+        embeddings = [],
+        time_first_prefill = None,
+        mtp_last_hidden = None,
+        mtp_last_aux = None,
+        plan_prefill_chunk = lambda chunk_size: (start, end, rec_last),
+        finish_prefill_chunk = lambda s, e, rl, results: finished.append((s, e, rl)),
+        is_prefill_done = lambda: False,
+        prefill = lambda results, chunk_size = None: finished.append(("solo", start, end)),
+    )
+    job._finished = finished
+    return job
+
+
+def test_advance_recurrent_states_packed_advances_each_state_by_own_segment_length():
+    states = [StubRecurrentState(0, position = 256), StubRecurrentState(1, position = 0), StubRecurrentState(2, position = 512)]
+    packed = (0, 180, 180 + 620, 180 + 620 + 75)
+    ids = torch.zeros((1, packed[-1]), dtype = torch.long)
+    advance_recurrent_states(ids, {"recurrent_states": states, "packed_prefill": packed}, model = None)
+
+    assert [s.position for s in states] == [256 + 180, 620, 512 + 75]
+    assert all(s.last_history == 0 and s.spec_row is None and s.post_advances == 1 for s in states)
+
+
+def test_packed_prefill_batches_heterogeneous_lengths_and_respects_page_disjointness():
+    g = Generator.__new__(Generator)
+    g.max_batch_size = 8
+    g._packed_prefill_ok = True
+    g._can_mix_mrope = True
+    g.active_jobs = []
+
+    # Job A (300 tok, pages 0,1), Job B (500 tok, shares page 1 -> must be skipped!),
+    # Job C (450 tok, pages 2,3, mRoPE), Job D (200 tok, page 4).
+    ja = make_plan_job(0, 300, [0, 1], mrope = False)
+    jb = make_plan_job(0, 500, [1, 5], mrope = False)
+    jc = make_plan_job(0, 450, [2, 3], mrope = True)
+    jd = make_plan_job(0, 200, [4], mrope = False)
+    g.active_jobs = [ja, jb, jc, jd]
+
+    packed_calls = []
+    rect_calls = []
+    g._run_packed_prefill_batch = lambda items, results: packed_calls.append([(j, s, e) for j, s, e, _ in items])
+    g._run_prefill_batch = lambda items, results: rect_calls.append([(j, s, e) for j, s, e, _ in items])
+
+    g._iterate_prefill_batches([ja, jb, jc, jd], [], chunk_size = None, budget = 1024, one_batch = True)
+
+    assert rect_calls == []
+    assert len(packed_calls) == 1
+    # A (300) + C (450) + D (200) = 950 <= 1024; B skipped due to overlapping physical page 1.
+    assert packed_calls[0] == [(ja, 0, 300), (jc, 0, 450), (jd, 0, 200)]
+
+
+def test_equal_length_same_mrope_uses_rectangular_batch_even_when_packed_enabled():
+    g = Generator.__new__(Generator)
+    g.max_batch_size = 8
+    g._packed_prefill_ok = True
+    g._can_mix_mrope = True
+
+    ja = make_plan_job(0, 512, [0, 1], mrope = False)
+    jb = make_plan_job(0, 512, [2, 3], mrope = False)
+    g.active_jobs = [ja, jb]
+
+    packed_calls = []
+    rect_calls = []
+    g._run_packed_prefill_batch = lambda items, results: packed_calls.append(items)
+    g._run_prefill_batch = lambda items, results: rect_calls.append([(j, s, e) for j, s, e, _ in items])
+
+    g._iterate_prefill_batches([ja, jb], [], chunk_size = None, budget = 2048, one_batch = True)
+
+    assert packed_calls == []
+    assert rect_calls == [[(ja, 0, 512), (jb, 0, 512)]]
+
+
+def test_run_packed_prefill_batch_builds_mixed_mrope_freqs_and_per_segment_mtp_shift():
+    inv_freq_1d = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype = torch.float32)
+    ja = make_plan_job(2, 5, [0], mrope = True, carry_hidden = torch.full((1, 1, 2), 9.0))
+    jb = make_plan_job(1, 3, [1], mrope = False, carry_hidden = None)
+
+    recorded = {}
+
+    class StubModel:
+        g_rope = SimpleNamespace(inv_freq = inv_freq_1d)
+        loaded_tp = False
+
+        def forward(self, input_ids, params):
+            recorded["target_ids"] = input_ids.clone()
+            recorded["target_params"] = dict(params)
+            # Distinctive per-token hidden values: token index + 1
+            total = input_ids.shape[1]
+            h = torch.arange(1, total + 1, dtype = torch.float32).view(1, total, 1).expand(1, total, 2).clone()
+            params["export_states"] = [h]
+
+    class StubDraft:
+        caps = {}
+        draft_verifier_params = {"export_state_norm_keys": {"mixer"}}
+
+        def prefill(self, input_ids, params):
+            recorded["draft_ids"] = input_ids.clone()
+            recorded["draft_params"] = dict(params)
+
+    g = Generator.__new__(Generator)
+    g.model = StubModel()
+    g.draft_model = StubDraft()
+    g.cache = "kv_cache"
+    g.draft_cache = "draft_kv_cache"
+    g.mtp_draft = True
+    g.prev_ids = 0
+    g._packed_prefill_ok = True
+    g._can_mix_mrope = True
+
+    g._run_packed_prefill_batch([(ja, 2, 5, False), (jb, 1, 3, True)], [])
+
+    tp = recorded["target_params"]
+    assert tp["packed_prefill"] == (0, 3, 5)
+    assert tp["position_ids"].tolist() == [[0, 1, 2, 3, 4]]
+    assert tp["inv_freq"].shape == (1, 5, 4)
+    # Segment A (2..5) came from alt_rope_freqs; segment B (1..3) computed from g_rope.inv_freq.
+    assert torch.allclose(tp["inv_freq"][0, 3:5], torch.tensor([[1.0], [2.0]]) * inv_freq_1d[None, :])
+
+    # MTP draft receives exact per-segment carry shift (never leaking segment A's tail into segment B!).
+    dp = recorded["draft_params"]
+    assert dp["packed_prefill"] == (0, 3, 5)
+    assert dp["position_ids"].tolist() == [[2, 3, 4, 1, 2]]
+    # Segment A hidden was [1,2,3] with carry 9 -> shifted [9,1,2]; segment B was [4,5] with carry 0 -> shifted [0,4].
+    assert dp["target_hidden"][0, :, 0].tolist() == [9.0, 1.0, 2.0, 0.0, 4.0]
+    assert ja.mtp_last_hidden[0, 0, 0].item() == 3.0
+    assert jb.mtp_last_hidden[0, 0, 0].item() == 5.0
+    assert ja._finished == [(2, 5, False)]
+    assert jb._finished == [(1, 3, True)]
+
+
+def test_packed_prefill_disables_write_page_revert_before_draft_failure():
+    p_prefix = SimpleNamespace(page_index = 0, can_revert = True)
+    p_write = SimpleNamespace(page_index = 1, can_revert = True)
+    p_other = SimpleNamespace(page_index = 2, can_revert = True)
+
+    ja = make_plan_job(PAGE_SIZE, PAGE_SIZE + 64, [0, 1], mrope = False)
+    ja.sequences[0].allocated_pages = [p_prefix, p_write]
+    jb = make_plan_job(0, 64, [2], mrope = False)
+    jb.sequences[0].allocated_pages = [p_other]
+
+    class StubModel:
+        loaded_tp = False
+
+        def forward(self, input_ids, params):
+            params["export_states"] = [torch.zeros((1, input_ids.shape[1], 2), dtype = torch.float32)]
+
+    class FailingDraft:
+        caps = {}
+        draft_verifier_params = {"export_state_norm_keys": {"mixer"}}
+
+        def prefill(self, input_ids, params):
+            raise RuntimeError("draft prefill boom")
+
+    g = Generator.__new__(Generator)
+    g.model = StubModel()
+    g.draft_model = FailingDraft()
+    g.cache = "kv"
+    g.draft_cache = "dkv"
+    g.mtp_draft = True
+    g.prev_ids = 0
+    g._packed_prefill_ok = True
+    g._can_mix_mrope = False
+
+    with pytest.raises(RuntimeError, match = "draft prefill boom"):
+        g._run_packed_prefill_batch([(ja, PAGE_SIZE, PAGE_SIZE + 64, False), (jb, 0, 64, False)], [])
+
+    # Read-only prefix page keeps can_revert=True; overwritten pages must have can_revert=False.
+    assert p_prefix.can_revert is True
+    assert p_write.can_revert is False
+    assert p_other.can_revert is False
+
+
+def test_admission_rejects_mismatched_layer_rope_and_sink_proj():
+    from exllamav3.modules import Attention
+
+    attn_ok = Attention.__new__(Attention)
+    attn_ok.modules = []
+    attn_ok.k_conv = attn_ok.v_conv = attn_ok.rel_bias = attn_ok.sink_proj = None
+    attn_ok.rope = SimpleNamespace(inv_freq = torch.tensor([1.0, 0.5]))
+
+    attn_diff = Attention.__new__(Attention)
+    attn_diff.modules = []
+    attn_diff.k_conv = attn_diff.v_conv = attn_diff.rel_bias = attn_diff.sink_proj = None
+    attn_diff.rope = SimpleNamespace(inv_freq = torch.tensor([1.0, 0.25]))
+
+    attn_sink = Attention.__new__(Attention)
+    attn_sink.modules = []
+    attn_sink.k_conv = attn_sink.v_conv = attn_sink.rel_bias = None
+    attn_sink.sink_proj = object()
+    attn_sink.rope = SimpleNamespace(inv_freq = torch.tensor([1.0, 0.5]))
+
+    g = Generator.__new__(Generator)
+    g.draft_model = None
+    g.model = SimpleNamespace(
+        loaded_tp = False,
+        g_rope = SimpleNamespace(inv_freq = torch.tensor([1.0, 0.5])),
+        modules = [attn_ok, attn_diff],
+    )
+    g._packed_prefill_ok = g._check_packed_prefill_support()
+    assert g._packed_prefill_ok is True
+    # Layer 1 uses a different inv_freq than g_rope -> mixed mRoPE must be rejected.
+    assert g._check_mix_mrope_support() is False
+
+    g.model.modules = [attn_ok, attn_sink]
+    assert g._check_packed_prefill_support() is False
+
+    class Gemma4Dummy:
+        loaded_tp = False
+        modules = [attn_ok]
+
+    g.model = Gemma4Dummy()
+    assert g._check_packed_prefill_support() is False
+
+
+def test_admission_recursively_inspects_parallel_decoder_blocks():
+    from exllamav3.modules import Attention, ParallelDecoderBlock
+
+    def _make_attn(inv, *, sink_proj = None):
+        a = Attention.__new__(Attention)
+        a.modules = []
+        a.k_conv = a.v_conv = a.rel_bias = None
+        a.sink_proj = sink_proj
+        a.rope = SimpleNamespace(inv_freq = torch.tensor(inv))
+        return a
+
+    def _make_pdb(attn):
+        blk = ParallelDecoderBlock.__new__(ParallelDecoderBlock)
+        blk.attn = attn
+        blk.modules = [attn]
+        return blk
+
+    class IterableModel:
+        loaded_tp = False
+        g_rope = SimpleNamespace(inv_freq = torch.tensor([1.0, 0.5]))
+
+        def __init__(self, blocks):
+            self.modules = blocks
+
+        def __iter__(self):
+            for m in self.modules:
+                yield from m
+
+    g = Generator.__new__(Generator)
+    g.draft_model = None
+
+    g.model = IterableModel([_make_pdb(_make_attn([1.0, 0.5])), _make_pdb(_make_attn([1.0, 0.25]))])
+    g._packed_prefill_ok = g._check_packed_prefill_support()
+    assert g._packed_prefill_ok is True
+    assert g._check_mix_mrope_support() is False
+
+    g.model = IterableModel([_make_pdb(_make_attn([1.0, 0.5])), _make_pdb(_make_attn([1.0, 0.5], sink_proj = object()))])
+    assert g._check_packed_prefill_support() is False
+
+
+def test_embedding_deepstack_layer_mismatch_and_pass2_overlap_rejected():
+    emb_ds2 = SimpleNamespace(first_index = 1000, mm_length = 10, deepstack_embeddings = [1, 2])
+    emb_ds3 = SimpleNamespace(first_index = 2000, mm_length = 10, deepstack_embeddings = [1, 2, 3])
+    emb_overlap_a = SimpleNamespace(first_index = 1000, mm_length = 10, deepstack_embeddings = None)
+    emb_overlap_b = SimpleNamespace(first_index = 1005, mm_length = 10, deepstack_embeddings = None)
+
+    # Case 1: DeepStack layer-count mismatch (2 vs 3) must not pack together.
+    g = Generator.__new__(Generator)
+    g.max_batch_size = 8
+    g._packed_prefill_ok = True
+    g._can_mix_mrope = True
+
+    ja = make_plan_job(0, 300, [0, 1], mrope = True)
+    jb = make_plan_job(0, 400, [2, 3], mrope = True)
+    ja.embeddings = [emb_ds2]
+    jb.embeddings = [emb_ds3]
+    g.active_jobs = [ja, jb]
+
+    packed_calls, rect_calls = [], []
+    g._run_packed_prefill_batch = lambda items, results: packed_calls.append(items)
+    g._run_prefill_batch = lambda items, results: rect_calls.append(items)
+
+    g._iterate_prefill_batches([ja, jb], [], chunk_size = None, budget = 1024, one_batch = True)
+    assert packed_calls == []
+    assert rect_calls == []
+    assert ja._finished == [("solo", 0, 300)]
+
+    # Case 2: Pass 2 (equal-length jobs > budget // 2) must reject overlapping embedding ID ranges.
+    jc = make_plan_job(0, PAGE_SIZE * 3, [0, 1, 2], mrope = False)
+    jd = make_plan_job(0, PAGE_SIZE * 3, [3, 4, 5], mrope = False)
+    jc.embeddings = [emb_overlap_a]
+    jd.embeddings = [emb_overlap_b]
+    g.active_jobs = [jc, jd]
+
+    g._iterate_prefill_batches([jc, jd], [], chunk_size = None, budget = PAGE_SIZE * 4, one_batch = True)
+    assert packed_calls == []
+    assert rect_calls == []
+    assert jc._finished == [("solo", 0, PAGE_SIZE * 3)]
+
+    # Case 3: Lead job itself contains two distinct overlapping embeddings (A, B) while candidate shares A.
+    je = make_plan_job(0, 300, [0, 1], mrope = False)
+    jf = make_plan_job(0, 400, [2, 3], mrope = False)
+    je.embeddings = [emb_overlap_a, emb_overlap_b]
+    jf.embeddings = [emb_overlap_a]
+    g.active_jobs = [je, jf]
+
+    g._iterate_prefill_batches([je, jf], [], chunk_size = None, budget = 1024, one_batch = True)
+    assert packed_calls == []
+    assert rect_calls == []
+    assert je._finished == [("solo", 0, 300)]

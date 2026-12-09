@@ -90,8 +90,9 @@ def _gr_dots_split_h_kernel(
 
         # Rare online rescale on massive activations to keep fp16 dot operand well inside [-65504, 65504]
         tmax = tl.max(tl.abs(xw), axis = 1)
-        if tl.max(tmax > 16384.0 * sc_run) != 0:
-            new_sc = tl.maximum(sc_run, tmax / 4096.0)
+        need_rescale = tmax > 16384.0 * sc_run
+        if tl.max(need_rescale) != 0:
+            new_sc = tl.where(need_rescale, tl.maximum(sc_run, tmax / 4096.0), sc_run)
             ratio = sc_run / new_sc
             a0 = a0 * ratio[:, None]
             if M_BLOCKS >= 2:
@@ -304,11 +305,11 @@ def gr_mix_triton(
         y_dtype_key = y_prev.dtype if has_apply else torch.float
 
         # Kernel 1 tile selection (cached per architecture + shape bucket via smem.pick_config)
-        r_bucket = 0 if sub <= 1024 else 1
+        r_bucket = 0 if sub <= 256 else (1 if sub <= 1024 else 2)
         gb10 = not ROCM and device_capability(dev) == (12, 1)
         if ROCM:
-            dots_cands = [(16, 32, 4, 1)] if r_bucket == 0 else [(32, 32, 4, 1), (16, 32, 4, 1)]
-        elif gb10 and r_bucket == 0:
+            dots_cands = [(16, 32, 4, 1)] if r_bucket <= 1 else [(32, 32, 4, 1), (16, 32, 4, 1)]
+        elif gb10 and r_bucket <= 1:
             # GB10 (few SMs, unified memory): wider row tiles win despite the smaller grid, most of all on
             # short chunks
             dots_cands = [(32, 64, 4, 2) if has_apply else (32, 32, 4, 3), (16, 32, 4, 3), (16, 32, 4, 2), (16, 32, 4, 1)]
@@ -316,6 +317,9 @@ def gr_mix_triton(
             dots_cands = [(32, 32, 8, 4), (64, 32, 8, 3), (32, 32, 4, 3), (32, 32, 4, 2), (16, 32, 4, 1)]
         elif r_bucket == 0:
             dots_cands = [(16, 32, 4, 3), (16, 32, 4, 2), (16, 32, 4, 1)]
+        elif r_bucket == 1:
+            # Keep BK=32 for bit-exact accumulation parity with r_bucket=0 while doubling row tile width
+            dots_cands = [(32, 32, 4, 3), (16, 32, 4, 3), (16, 32, 4, 2), (16, 32, 4, 1)]
         elif has_apply:
             dots_cands = [(32, 64, 8, 2), (32, 32, 4, 3), (32, 32, 4, 2), (16, 32, 4, 2), (16, 32, 4, 1)]
         else:

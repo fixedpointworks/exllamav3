@@ -556,25 +556,47 @@ class QSAIndexer(Module):
             .view(bsz, seqlen, H, dk)
         kraw = self._workspace(R, R * dk, torch.half, "qsa_up_k", dev) \
             .view(bsz, seqlen, dk)
+        packed = params.get("packed_prefill")
         with torch.cuda.device(dev):
             _qsa_stage_kernel[(R, H + 1)](
                 qk, self._norm_w_half("q", dev), q, kraw, R,
                 eps = float(self.q_layernorm.rms_norm_eps), H_i = H, D = dk,
             )
-            rope.apply(q, None, 0, seqlens, None, True)
-            _mla_plane_update_kernel[(R,)](
-                kraw, layer.raw_k, bt, seqlens, npr, seqlen,
-                page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
-            )
-            # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
-            # value keeps one compile across chunk lengths
-            _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
-                layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
-                rope.inv_freq, bt, seqlens, npr, seqlen,
-                page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
-                attn_factor = float(rope.attn_factor),
-                eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
-            )
+            if packed is not None:
+                assert bsz == 1, "QSAIndexer packed_prefill requires bsz=1"
+                for seg_i, (s0, s1) in enumerate(zip(packed[:-1], packed[1:])):
+                    seg_len = s1 - s0
+                    q_s = q[:, s0:s1]
+                    kraw_s = kraw[:, s0:s1]
+                    bt_s = bt[seg_i:seg_i + 1]
+                    cs_s = seqlens[seg_i:seg_i + 1]
+                    rope.apply(q_s, None, 0, cs_s, None, True)
+                    _mla_plane_update_kernel[(seg_len,)](
+                        kraw_s, layer.raw_k, bt_s, cs_s, npr, seg_len,
+                        page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
+                    )
+                    _qsa_pool_update_kernel[(1, seg_len // cr + 1)](
+                        layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
+                        rope.inv_freq, bt_s, cs_s, npr, seg_len,
+                        page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
+                        attn_factor = float(rope.attn_factor),
+                        eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
+                    )
+            else:
+                rope.apply(q, None, 0, seqlens, None, True)
+                _mla_plane_update_kernel[(R,)](
+                    kraw, layer.raw_k, bt, seqlens, npr, seqlen,
+                    page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
+                )
+                # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
+                # value keeps one compile across chunk lengths
+                _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
+                    layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
+                    rope.inv_freq, bt, seqlens, npr, seqlen,
+                    page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
+                    attn_factor = float(rope.attn_factor),
+                    eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
+                )
         return q
 
     def update_planes_ref(

@@ -686,6 +686,9 @@ class Model(Model_TPMixin, Model_LSMixin):
                     "Cannot specify reserve_per_device or use_per_device when loading to single device."
                 assert not tensor_p, \
                     "Cannot use tensor_p when loading to single device."
+                device = torch.device(device)
+                if device.type == "cuda" and device.index is None:
+                    device = torch.device("cuda", torch.cuda.current_device())
                 self._load_single(progressbar, device, self.config, self.modules, verbose, attached)
                 self.output_device = self.modules[-1].device
 

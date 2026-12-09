@@ -10,6 +10,7 @@
 
 #include "norm.cuh"
 #include "hgemm.cuh"
+#include "exl3_igemm_ragged.cuh"
 #include "turing/fa75.cuh"
 #include "rope.cuh"
 #include "activation.cuh"
@@ -96,6 +97,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("HAS_DET_GEMM") = true;              // routing_gemm_det, det_quant_weight, det_math_test
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_IGEMM_RAGGED") = cuda_only;     // igemm_had_ragged (BM=64 INT8 ragged GEMM)
+    m.attr("HAS_EXL3_IGEMM_RAGGED") = cuda_only;// exl3_igemm_had_ragged (online-decoded BM=32/64 INT8 ragged GEMM)
     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, reconstruct_int8_batch, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
     m.attr("HAS_DFLASH2") = true;               // dflash2_dynconv, dflash2_selector_walk, dflash2_topk
 
@@ -268,6 +270,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("igemm_had_ragged", &igemm_had_ragged, "igemm_had_ragged",
           py::arg("a"), py::arg("b"), py::arg("y"), py::arg("row_scales"), py::arg("svh_ptrs"),
           py::arg("w_scale"), py::arg("counts"), py::arg("tiles") = c10::nullopt);
+    m.def("exl3_igemm_had_ragged", &exl3_igemm_had_ragged, "exl3_igemm_had_ragged",
+          py::arg("a"), py::arg("trellis_ptrs"), py::arg("y"), py::arg("row_scales"), py::arg("svh_ptrs"),
+          py::arg("K"), py::arg("mcg"), py::arg("mul1"), py::arg("tiles"), py::arg("bm_tile") = 64);
     m.def("hgemm_f16acc", &hgemm_f16acc, "hgemm_f16acc");
     m.def("hgemm_f16acc_status", &hgemm_f16acc_status, "hgemm_f16acc_status");
     m.def("fa75_fwd", &fa75_fwd, "fa75_fwd");

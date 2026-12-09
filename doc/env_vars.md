@@ -288,6 +288,24 @@ order. flash-attn is an optional dependency; when it is not installed, this swit
 FA2 across supported hardware and cover more cases (quantized caches, head dims > 256,
 attention sinks); this switch exists for A/B comparison.
 
+### `EXL3_PACKED_PREFILL` (default: `1`)
+
+Pack heterogeneous-length single-sequence prefill chunks with disjoint physical KV write pages
+into a single `(1, sum(L_i))` forward pass so linear projections, MoE weights, and MTP draft
+prefill are read once per batch while attention, QSA, GDN, and PLE slice per segment. Disabled
+automatically on unsupported architectures (TP, `Gemma4*`, `ShortConv`, `Mamba2`, `AttnResidual`,
+`DSV4Attention`, `MLAAttention`, conv/rel-bias/sink-proj attention). Set `0` to fall back to
+equal-length rectangular / solo prefill batching.
+
+### `EXL3_RECURRENT_PROVEN_CP` (default: `0`)
+
+For text-only prompts on recurrent/hybrid models, pause to stash a recurrent checkpoint only at
+proven-reused KV prefix boundaries (`kv_prefix_pages * PAGE_SIZE`, matching multimodal prompts)
+or exact page-aligned prefill lengths (`len(sequence_ids) - 1`) instead of splitting every
+uncached prompt at its last full page. Recommended (`1`) for single-turn serving workloads where
+unique prompt tails are rarely reused; leave `0` for multi-turn chat where turn 2 immediately
+extends turn 1's full prompt.
+
 ## EXL3 GEMM / GEMV
 
 ### `EXL3_GEMV` (default: `1`)
@@ -926,14 +944,19 @@ fp16 input of the down projection, as in the per-expert path). `EXL3_MOE_BATCH_R
 covers GPU-resident experts, `EXL3_MOE_STREAM_BATCH_RECON` the streamed CPU experts (the
 `EXL3_MOE_STREAM_FUSED_T` overflow tier). Set to `0` to restore the per-expert loops.
 
-### `EXL3_MOE_RECON_TILES` (default: `0`), `EXL3_MOE_RECON_BATCH` (default: `16`), `EXL3_MOE_RECON_PAD` (default: `1.1`), `EXL3_MOE_RECON_ROWS` (default: `16384`), `EXL3_MOE_RECON_MB` (default: `256`), `EXL3_MOE_RECON_MAX_ROWS` (default: unset), `EXL3_MOE_RECON_FOLDED` (default: `1`)
+### `EXL3_MOE_RECON_TILES` (default: `0`), `EXL3_MOE_RECON_BATCH` (default: `16`), `EXL3_MOE_RECON_PAD` (default: `1.1`), `EXL3_MOE_RECON_ROWS` (default: `16384`), `EXL3_MOE_RECON_MB` (default: `256`), `EXL3_MOE_RECON_MAX_ROWS` (default: unset), `EXL3_MOE_RECON_FOLDED` (default: `1`), `EXL3_MOE_RECON_FUSED_I8` (default: `1`)
 
 Tuning for the batched reconstruct tier. By default every expert above the fused kernel's row
 capacity joins the tier, up to the padded-row budget per group (`EXL3_MOE_RECON_ROWS`): the
 tier's one reconstruct and one library GEMM per projection over a slab beat the per-expert path
 (a reconstruct, three GEMMs and a gather and scatter per expert) at every row count, including
 the experts a large chunk piles thousands of rows onto, on both the full-rate and the half-rate
-fp32-accumulate GPUs. `EXL3_MOE_RECON_TILES` restores the earlier limit, a budget of output tiles
+fp32-accumulate GPUs. On CUDA SM80+ with INT8 ragged MoE enabled and `K <= 5`,
+`EXL3_MOE_RECON_FUSED_I8=1` streams packed EXL3 trellis weights directly into
+`exl3_igemm_had_ragged` (BM=32/64), avoiding `reconstruct_int8_batch` and the INT8 weight
+scratch buffer (automatically falling back to `reconstruct_int8_batch` + `igemm_had_ragged`
+only for degenerate super-hot groups averaging > 512 rows/expert whose weights fit within
+`EXL3_MOE_RECON_MB`); set to `0` to always use the legacy reconstruct path. `EXL3_MOE_RECON_TILES` restores the earlier limit, a budget of output tiles
 (`m/128 * n/128`) above which an expert's GEMM was assumed to fill the GPU on its own and the
 expert stayed on the per-expert path; `0` batches
 every expert; `EXL3_MOE_RECON_MAX_ROWS` overrides the derived row cap directly. The other

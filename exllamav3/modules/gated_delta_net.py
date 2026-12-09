@@ -1318,7 +1318,8 @@ class GatedDeltaNet(Module):
             self.bc_split and save_state and
             recurrent_slots is not None and
             bsz >= 1 and seqlen >= 1 and _bc_slot_ok(bsz, seqlen) and
-            not spec_step
+            not spec_step and
+            "packed_prefill" not in params
         ):
             stage_key = id(rsl) if save_history else 0
             if self.bc.needs_configure(bsz, seqlen, save_history, stage_key):
@@ -1341,6 +1342,7 @@ class GatedDeltaNet(Module):
         if (
             sub > 0 and bsz * seqlen > sub and seqlen > 1 and
             not save_history and not spec_step and
+            "packed_prefill" not in params and
             "capture" not in params and "capture_sens" not in params
         ):
             sub_seq = max(1, sub // bsz)
@@ -1512,41 +1514,89 @@ class GatedDeltaNet(Module):
                 self.beta_scale
             )
 
-        # Convolution
-        mixed_qkv = causal_conv1d_update(
-            mixed_qkv = mixed_qkv,
-            conv_state = conv_state,
-            recurrent_slots = recurrent_slots,
-            conv1d_weight = self.conv1d_weight_flat,
-            conv1d_bias = self.conv1d_bias,
-            history = save_history,
-            params = params,
-            token_major = conv_token_major,
-            incremental = bool(spec_step),
-        )
-        if save_history:
-            mixed_qkv = staged_conv.copy_(mixed_qkv)
+        packed = params.get("packed_prefill")
+        if packed is not None:
+            assert bsz == 1 and not save_history and not spec_step, \
+                "GatedDeltaNet packed_prefill requires bsz=1 and no history/spec_step"
+            slots_scan_cpu = get_for_device(params, "recurrent_slots_scan", "cpu", None)
+            seg_outs = []
+            for seg_i, (s0, s1) in enumerate(zip(packed[:-1], packed[1:])):
+                seg_qkv = (
+                    mixed_qkv[:, s0:s1, :].contiguous()
+                    if conv_token_major
+                    else mixed_qkv[:, :, s0:s1].contiguous()
+                )
+                seg_rslot = None if recurrent_slots is None else recurrent_slots[seg_i:seg_i + 1]
+                seg_sslot = None if slots_scan is None else slots_scan[seg_i:seg_i + 1]
+                seg_params = {} if slots_scan_cpu is None else {"recurrent_slots_scan": slots_scan_cpu[seg_i:seg_i + 1]}
+                seg_conv = causal_conv1d_update(
+                    mixed_qkv = seg_qkv,
+                    conv_state = conv_state,
+                    recurrent_slots = seg_rslot,
+                    conv1d_weight = self.conv1d_weight_flat,
+                    conv1d_bias = self.conv1d_bias,
+                    history = False,
+                    params = seg_params,
+                    token_major = conv_token_major,
+                    incremental = False,
+                )
+                seg_out = gated_delta_rule_fn(
+                    mixed_qkv = seg_conv,
+                    beta = beta[:, s0:s1].contiguous(),
+                    g = g[:, s0:s1].contiguous(),
+                    recurrent_state = recurrent_state,
+                    recurrent_slots = seg_sslot,
+                    slots_in = None,
+                    history = False,
+                    save_state = save_state,
+                    num_k_heads = self.num_k_heads,
+                    num_v_heads = self.num_v_heads,
+                    k_dim = self.k_dim,
+                    v_dim = self.v_dim,
+                    k_head_dim = self.k_head_dim,
+                    v_head_dim = self.v_head_dim,
+                    params = seg_params,
+                    channelwise_g = self.kda,
+                )
+                seg_outs.append(seg_out)
+            core_attn_out = seg_outs[0] if len(seg_outs) == 1 else torch.cat(seg_outs, dim = 1)
+            del mixed_qkv, beta, g, seg_outs
+        else:
+            # Convolution
+            mixed_qkv = causal_conv1d_update(
+                mixed_qkv = mixed_qkv,
+                conv_state = conv_state,
+                recurrent_slots = recurrent_slots,
+                conv1d_weight = self.conv1d_weight_flat,
+                conv1d_bias = self.conv1d_bias,
+                history = save_history,
+                params = params,
+                token_major = conv_token_major,
+                incremental = bool(spec_step),
+            )
+            if save_history:
+                mixed_qkv = staged_conv.copy_(mixed_qkv)
 
-        # Delta rule
-        core_attn_out = gated_delta_rule_fn(
-            mixed_qkv = mixed_qkv,
-            beta = beta,
-            g = g,
-            recurrent_state = recurrent_state,
-            recurrent_slots = slots_scan,
-            slots_in = slots_scan_in,
-            history = scan_history,
-            save_state = save_state,
-            num_k_heads = self.num_k_heads,
-            num_v_heads = self.num_v_heads,
-            k_dim = self.k_dim,
-            v_dim = self.v_dim,
-            k_head_dim = self.k_head_dim,
-            v_head_dim = self.v_head_dim,
-            params = params,
-            channelwise_g = self.kda,
-        )
-        del mixed_qkv, beta, g
+            # Delta rule
+            core_attn_out = gated_delta_rule_fn(
+                mixed_qkv = mixed_qkv,
+                beta = beta,
+                g = g,
+                recurrent_state = recurrent_state,
+                recurrent_slots = slots_scan,
+                slots_in = slots_scan_in,
+                history = scan_history,
+                save_state = save_state,
+                num_k_heads = self.num_k_heads,
+                num_v_heads = self.num_v_heads,
+                k_dim = self.k_dim,
+                v_dim = self.v_dim,
+                k_head_dim = self.k_head_dim,
+                v_head_dim = self.v_head_dim,
+                params = params,
+                channelwise_g = self.kda,
+            )
+            del mixed_qkv, beta, g
 
         # Norm
         core_attn_out = self.norm.forward(core_attn_out, params, gate = z)
