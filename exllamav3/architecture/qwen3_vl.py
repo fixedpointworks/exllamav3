@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 # Bounded GPU cache for freshly encoded visual embeddings so immediate prefill avoids D2H->H2D stalls
 # while TabbyAPI's host LRU cache still owns CPU memory (strictly capped to prevent VRAM growth).
 _HOT_GPU_EMB_MAX_BYTES = 64 * 1024 * 1024
+_INV_FREQ_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _MAX_VISION_BATCH_IMAGES = 4
 _MAX_VISION_BATCH_PATCHES = 16384
 _hot_gpu_emb: OrderedDict[int, tuple[torch.Tensor, torch.cuda.Event | None, int]] = OrderedDict()
@@ -221,6 +222,10 @@ class Qwen3VLVisionModel(Model):
     ):
         super().__init__(config, **kwargs)
         self.config = config
+        self._inv_freq_cache_lock = threading.Lock()
+        self._inv_freq_cache: OrderedDict[tuple, tuple[torch.Tensor, int, torch.cuda.Event | None]] = OrderedDict()
+        self._inv_freq_cache_bytes = 0
+        self._inv_freq_cache_gen = 0
         self.caps.update({
             "image_input": True,
             "default_vision_bits": 6,
@@ -426,21 +431,54 @@ class Qwen3VLVisionModel(Model):
         return { "grid_thw": torch.tensor([[1, 86, 128]]) }
 
 
+    @override
+    def unload(self):
+        super().unload()
+        with self._inv_freq_cache_lock:
+            self._inv_freq_cache_gen += 1
+            self._inv_freq_cache.clear()
+            self._inv_freq_cache_bytes = 0
+
+
     def _cached_inv_freq(self, grid_thw: tuple[int, int, int]) -> torch.Tensor:
         v = self.config.vision
         dev = self._vision_device()
-        cache = getattr(self, "_inv_freq_cache", None)
-        if cache is None:
-            cache = self._inv_freq_cache = {}
         key = (grid_thw, dev)
-        inv_freq = cache.get(key)
-        if inv_freq is None:
-            inv_freq = qwen2_position_embedding_grid_2d(grid_thw, v.head_dim, v.spatial_merge_size, v.rope_theta)
-            if dev.type == "cuda":
-                inv_freq = inv_freq.to(dev)
-            if len(cache) >= 64:
-                cache.clear()
-            cache[key] = inv_freq
+        cur_stream = torch.cuda.current_stream(dev) if dev.type == "cuda" else None
+        ready_ev = None
+        with self._inv_freq_cache_lock:
+            gen = self._inv_freq_cache_gen
+            cached = self._inv_freq_cache.get(key)
+            if cached is not None:
+                self._inv_freq_cache.move_to_end(key)
+                inv_freq, _, ready_ev = cached
+            else:
+                inv_freq = None
+        if inv_freq is not None:
+            if cur_stream is not None:
+                if ready_ev is not None:
+                    cur_stream.wait_event(ready_ev)
+                inv_freq.record_stream(cur_stream)
+            return inv_freq
+        inv_freq = qwen2_position_embedding_grid_2d(grid_thw, v.head_dim, v.spatial_merge_size, v.rope_theta)
+        if dev.type == "cuda":
+            inv_freq = inv_freq.to(dev)
+        nbytes = inv_freq.numel() * inv_freq.element_size()
+        if nbytes <= _INV_FREQ_CACHE_MAX_BYTES:
+            if cur_stream is not None:
+                ready_ev = torch.cuda.Event()
+                ready_ev.record(cur_stream)
+                inv_freq.record_stream(cur_stream)
+            with self._inv_freq_cache_lock:
+                if self._inv_freq_cache_gen == gen:
+                    old = self._inv_freq_cache.pop(key, None)
+                    if old is not None:
+                        self._inv_freq_cache_bytes -= old[1]
+                    while self._inv_freq_cache and self._inv_freq_cache_bytes + nbytes > _INV_FREQ_CACHE_MAX_BYTES:
+                        _, (_, sz, _) = self._inv_freq_cache.popitem(last = False)
+                        self._inv_freq_cache_bytes -= sz
+                    self._inv_freq_cache[key] = (inv_freq, nbytes, ready_ev)
+                    self._inv_freq_cache_bytes += nbytes
         return inv_freq
 
 

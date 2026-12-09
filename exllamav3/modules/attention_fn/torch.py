@@ -3,6 +3,69 @@ from .common import AttnArgs, AttnFn, get_non_causal_span_arglist
 from ...util.backend import sdpa_prefill, fa75_prefill
 import torch.nn.functional as F
 
+_HAS_ATEN_FA2 = (
+    hasattr(torch.backends.cuda, "SDPAParams") and
+    hasattr(torch.backends.cuda, "can_use_flash_attention") and
+    hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
+)
+
+
+def fn_torch_sdpa_fa2_nocache(args: AttnArgs) -> torch.Tensor | None:
+    """
+    Cache-less CUDA FlashAttention-2 for non-power-of-two head dims (e.g. ViT head_dim=72).
+    Avoids Triton's next_power_of_2 zero-padding (72 -> 128) and invokes the underlying FA2 op
+    directly without mutating process-global sdpa_kernel backend flags (thread-safe).
+    """
+    if (
+        not _HAS_ATEN_FA2 or
+        args.has_kv_cache() or
+        args.is_swa() or
+        args.is_varlen() or
+        args.is_gqa() or
+        args.q_len <= 0 or
+        args.kv_len <= 0 or
+        (args.causal and args.q_len != args.kv_len) or
+        args.softcap != 0.0 or
+        args.sinks is not None or
+        args.non_causal_spans or
+        args.per_query() or
+        not (args.sm_scale > 0.0) or
+        args.dim <= 0 or
+        args.dim > 256 or
+        args.dim % 8 != 0 or
+        (args.dim & (args.dim - 1)) == 0 or
+        args.v.shape[-1] != args.dim or
+        args.q.device.type != "cuda" or
+        args.k.device != args.q.device or
+        args.v.device != args.q.device or
+        torch.version.hip is not None or
+        args.q.dtype not in (torch.float16, torch.bfloat16) or
+        args.k.dtype != args.q.dtype or
+        args.v.dtype != args.q.dtype or
+        not args.q.is_contiguous() or
+        not args.k.is_contiguous() or
+        not args.v.is_contiguous() or
+        not torch.backends.cuda.flash_sdp_enabled()
+    ):
+        return None
+
+    qt = args.q.transpose(1, 2)
+    kt = args.k.transpose(1, 2)
+    vt = args.v.transpose(1, 2)
+    with torch.cuda.device(args.q.device):
+        params = torch.backends.cuda.SDPAParams(qt, kt, vt, None, 0.0, args.causal, False)
+        if not torch.backends.cuda.can_use_flash_attention(params, debug = False):
+            return None
+        return torch.ops.aten._scaled_dot_product_flash_attention(
+            qt,
+            kt,
+            vt,
+            dropout_p = 0.0,
+            is_causal = args.causal,
+            return_debug_mask = False,
+            scale = args.sm_scale,
+        )[0].transpose(1, 2)
+
 
 def _causal_lower_right(*args):
     # torch.nn.attention.bias pulls in torch._dynamo (~0.5 s at import) and is only needed on this

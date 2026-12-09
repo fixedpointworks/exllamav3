@@ -2,7 +2,12 @@ import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
-from .torch import fn_torch_sdpa_fallback_cache, fn_torch_sdpa_fallback_nocache, fn_torch_reference
+from .torch import (
+    fn_torch_sdpa_fa2_nocache,
+    fn_torch_sdpa_fallback_cache,
+    fn_torch_sdpa_fallback_nocache,
+    fn_torch_reference,
+)
 from .xformers import fn_xformers_cutlass_fallback_cache, fn_xformers_cutlass_fallback_nocache
 from .triton_paged import (
     _qc_staging,
@@ -53,6 +58,7 @@ _fns_per_query_qc: list[AttnFn] = [
 _qc_attn = _qc_staging < 2
 
 attn_fns: list[AttnFn] = _fns_triton_fast + [
+    fn_torch_sdpa_fa2_nocache,
     fn_triton_attn_nocache,
     fn_triton_paged_attn,
     fn_triton_paged_attn_longq,

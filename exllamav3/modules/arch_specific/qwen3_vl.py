@@ -1,4 +1,6 @@
 from __future__ import annotations
+from collections import OrderedDict
+import threading
 import torch
 from ...util.device_copy import to_device
 from torch import nn
@@ -8,6 +10,11 @@ from ...util.tensor import to2
 from typing_extensions import override
 from ...model.model_tp_alloc import TPAllocation
 import torch.nn.functional as F
+
+
+# Strict VRAM cap on cached interpolated 2D position embeddings so varied crop sizes cannot
+# accumulate gigabytes of resident GPU tensors across requests.
+_POS_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
 
 class Qwen3VLPosEmbedding(Module):
@@ -34,10 +41,14 @@ class Qwen3VLPosEmbedding(Module):
         self.out_dtype = out_dtype
 
         self.embedding = None
-        self._pos_cache: dict[tuple, torch.Tensor] = {}
+        self._pos_cache: OrderedDict[tuple, tuple[torch.Tensor, int, torch.cuda.Event | None]] = OrderedDict()
+        self._pos_cache_bytes = 0
+        self._pos_cache_gen = 0
+        self._pos_cache_lock = threading.Lock()
 
 
-    def fast_pos_embed_interpolate(self, grid_thw):
+    def fast_pos_embed_interpolate(self, grid_thw, embedding: nn.Embedding | None = None):
+        emb = self.embedding if embedding is None else embedding
         grid_ts, grid_hs, grid_ws = grid_thw[:, 0], grid_thw[:, 1], grid_thw[:, 2]
 
         idx_list = [[] for _ in range(4)]
@@ -74,12 +85,21 @@ class Qwen3VLPosEmbedding(Module):
                 idx_list[i].extend(indices[i].tolist())
                 weight_list[i].extend(weights[i].tolist())
 
-        idx_tensor = torch.tensor(idx_list, dtype = torch.long, device = self.embedding.weight.device)
-        weight_tensor = torch.tensor(
-            weight_list, dtype = self.embedding.weight.dtype, device = self.embedding.weight.device
-        )
-        pos_embeds = self.embedding(idx_tensor) * weight_tensor[:, :, None]
-        patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
+        dev = emb.weight.device
+        dtype = emb.weight.dtype
+        # Accumulate one bilinear corner at a time so peak GPU memory is 1x [N, H] instead of
+        # 2x [4, N, H] (saves ~0.6-1.0 GiB on high-resolution images), keeping exact left-to-right sum order.
+        patch_pos_embeds = None
+        for i in range(4):
+            idx_i = torch.tensor(idx_list[i], dtype = torch.long, device = dev)
+            w_i = torch.tensor(weight_list[i], dtype = dtype, device = dev)
+            term = emb(idx_i)
+            term.mul_(w_i.unsqueeze(-1))
+            if patch_pos_embeds is None:
+                patch_pos_embeds = term
+            else:
+                patch_pos_embeds.add_(term)
+            del idx_i, w_i, term
 
         patch_pos_embeds = patch_pos_embeds.split([h * w for h, w in zip(grid_hs, grid_ws)])
 
@@ -110,19 +130,27 @@ class Qwen3VLPosEmbedding(Module):
     def load(self, device: torch.device, **kwargs):
         self.device = device
         weight = self.config.stc.get_tensor(self.key + ".weight", self.device, allow_bf16 = True)
-        self.embedding = nn.Embedding(
+        emb = nn.Embedding(
             self.num_position_embeddings,
             self.hidden_size,
             device = "meta"
         )
-        self.embedding.weight = nn.Parameter(weight, requires_grad = False)
+        emb.weight = nn.Parameter(weight, requires_grad = False)
+        with self._pos_cache_lock:
+            self._pos_cache_gen += 1
+            self._pos_cache.clear()
+            self._pos_cache_bytes = 0
+            self.embedding = emb
 
 
     @override
     def unload(self):
         self.device = None
-        self.embedding = None
-        self._pos_cache.clear()
+        with self._pos_cache_lock:
+            self._pos_cache_gen += 1
+            self._pos_cache.clear()
+            self._pos_cache_bytes = 0
+            self.embedding = None
 
 
     def forward(
@@ -132,13 +160,43 @@ class Qwen3VLPosEmbedding(Module):
         out_dtype: torch.dtype | None = None
     ):
         grid_thw = params["grid_thw"]
-        key = tuple(grid_thw.flatten().tolist())
-        pos_emb = self._pos_cache.get(key)
-        if pos_emb is None or pos_emb.device != x.device:
-            pos_emb = to_device(self.fast_pos_embed_interpolate(grid_thw), x.device)
-            if len(self._pos_cache) >= 64:
-                self._pos_cache.clear()
-            self._pos_cache[key] = pos_emb
+        key = (tuple(grid_thw.flatten().tolist()), x.device)
+        cur_stream = torch.cuda.current_stream(x.device) if x.device.type == "cuda" else None
+        ready_ev = None
+        with self._pos_cache_lock:
+            gen = self._pos_cache_gen
+            emb = self.embedding
+            cached = self._pos_cache.get(key)
+            if cached is not None:
+                self._pos_cache.move_to_end(key)
+                pos_emb, _, ready_ev = cached
+            else:
+                pos_emb = None
+        if pos_emb is not None:
+            if cur_stream is not None:
+                if ready_ev is not None:
+                    cur_stream.wait_event(ready_ev)
+                pos_emb.record_stream(cur_stream)
+        else:
+            if emb is not None and emb.weight.device.type == "cuda":
+                emb.weight.record_stream(torch.cuda.current_stream(emb.weight.device))
+            pos_emb = to_device(self.fast_pos_embed_interpolate(grid_thw, embedding = emb), x.device)
+            nbytes = pos_emb.numel() * pos_emb.element_size()
+            if nbytes <= _POS_CACHE_MAX_BYTES:
+                if cur_stream is not None:
+                    ready_ev = torch.cuda.Event()
+                    ready_ev.record(cur_stream)
+                    pos_emb.record_stream(cur_stream)
+                with self._pos_cache_lock:
+                    if self._pos_cache_gen == gen and self.embedding is emb:
+                        old = self._pos_cache.pop(key, None)
+                        if old is not None:
+                            self._pos_cache_bytes -= old[1]
+                        while self._pos_cache and self._pos_cache_bytes + nbytes > _POS_CACHE_MAX_BYTES:
+                            _, (_, sz, _) = self._pos_cache.popitem(last = False)
+                            self._pos_cache_bytes -= sz
+                        self._pos_cache[key] = (pos_emb, nbytes, ready_ev)
+                        self._pos_cache_bytes += nbytes
         x += pos_emb
         return to2(x, out_dtype, self.out_dtype)
 
