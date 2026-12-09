@@ -2103,7 +2103,7 @@ class Generator:
             else:
                 try:
                     lead_job.prefill(results, chunk_size)
-                    if lead_rl and chunk_size is None and not lead_job.is_prefill_done():
+                    if lead_rl and not lead_job.is_prefill_done():
                         seq = lead_job.sequences[0]
                         tail = len(seq.sequence_ids) - 1 - seq.kv_position
                         if 0 < tail and lead_rem + tail <= budget:

@@ -501,7 +501,10 @@ def test_unreadable_checkpoint_falls_back_to_a_lower_one():
         def allocate_pages(self, page_hashes, new_unique_pages, recurrent_pages, protected, restore_limit):
             assert recurrent_pages == [1, 3]
             self.metrics["alloc_cached_pages"] += 4
-            return [SimpleNamespace(page_index = i) for i in range(6)], 4 * PAGE_SIZE, 4, 0
+            return [
+                SimpleNamespace(page_index = i, kv_position = PAGE_SIZE if i < 4 else 0)
+                for i in range(6)
+            ], 4 * PAGE_SIZE, 4, 0
 
     seq = Sequence.__new__(Sequence)
     seq.page_hashes = hashes
@@ -511,6 +514,7 @@ def test_unreadable_checkpoint_falls_back_to_a_lower_one():
     table = Table()
     _, cached_pages, _, stashed = seq.allocate_pages(table, Recurrent())
     assert cached_pages == 2 and seq.kv_position == 2 * PAGE_SIZE and stashed["position"] == 2 * PAGE_SIZE
+    assert seq.kv_prefix_pages == 4
     assert table.metrics == {"alloc_cached_pages": 2, "alloc_kv_only_pages": 2}
 
     # No readable checkpoint at all: start from the beginning
@@ -518,6 +522,7 @@ def test_unreadable_checkpoint_falls_back_to_a_lower_one():
     table = Table()
     _, cached_pages, _, stashed = seq.allocate_pages(table, Recurrent())
     assert cached_pages == 0 and seq.kv_position == 0 and stashed is None
+    assert seq.kv_prefix_pages == 4
 
 
 def test_abort_stops_all_writes(device, tmp_path):

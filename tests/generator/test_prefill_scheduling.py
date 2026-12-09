@@ -446,6 +446,88 @@ def test_plan_prefill_chunk_stamps_time_first_prefill_when_fully_cached():
     assert job.time_first_prefill is not None
 
 
+def test_plan_prefill_chunk_multimodal_recurrent_prefix_checkpointing():
+    def make_mm_job(seqlen, kv_pos, mm_first_page, kv_prefix_pages, caps = None):
+        n_pages = (seqlen + PAGE_SIZE - 1) // PAGE_SIZE
+        pages = [
+            SimpleNamespace(kv_position = PAGE_SIZE if i < kv_prefix_pages else 0, can_revert = True)
+            for i in range(n_pages)
+        ]
+        seq = SimpleNamespace(
+            prefill_complete = False,
+            kv_position = kv_pos,
+            sequence_ids = range(seqlen + 1),
+            allocated_pages = pages,
+            mm_first_page = mm_first_page,
+            kv_prefix_pages = kv_prefix_pages,
+        )
+        job = Job.__new__(Job)
+        job.sequences = [seq]
+        job.recurrent_state = SimpleNamespace(position = kv_pos)
+        job.generator = SimpleNamespace(
+            max_chunk_size = 4096,
+            recurrent_cache = object(),
+            model = SimpleNamespace(caps = caps or {}),
+        )
+        job.cached_pages = kv_pos // PAGE_SIZE
+        job.time_first_prefill = None
+        job.embeddings = [SimpleNamespace()]
+        job.alt_rope_freqs = None
+        return job
+
+    # Short prefix (< 1 page) and no KV reuse: never splits.
+    assert make_mm_job(1200, 0, mm_first_page = 0, kv_prefix_pages = 0).plan_prefill_chunk(None) == (0, 1200, False)
+
+    # Shared text prefix >= 1 page before first image: splits once at mm_first_page when cold,
+    # then runs in one pass when resumed from the cached checkpoint.
+    assert make_mm_job(1357, 0, mm_first_page = 1, kv_prefix_pages = 0).plan_prefill_chunk(None) == (0, PAGE_SIZE, True)
+    assert make_mm_job(1357, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 1).plan_prefill_chunk(None) == (PAGE_SIZE, 1357, False)
+
+    # Proven KV prefix reuse across a shared reference image (3 full pages in VRAM, checkpoint only at page 1):
+    # promotes the deeper prefix to a recurrent checkpoint on causal models, but stays at mm_first_page on atomic/exact MM models.
+    assert make_mm_job(1394, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 3).plan_prefill_chunk(None) == (PAGE_SIZE, 3 * PAGE_SIZE, True)
+    assert make_mm_job(1394, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 3, caps = {"atomic_mm_prefill": True}).plan_prefill_chunk(None) == (PAGE_SIZE, 1394, False)
+    assert make_mm_job(1394, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 3, caps = {"mm_exact_chunks": True}).plan_prefill_chunk(None) == (PAGE_SIZE, 1394, False)
+
+
+def test_checkpoint_tail_continuation_respects_shared_chunk_budget():
+    class SplitStubJob(BatchStubJob):
+        def plan_prefill_chunk(self, chunk_size = None):
+            if self.generating:
+                return None
+            if self.sequences[0].kv_position == 0:
+                return (0, PAGE_SIZE, True)
+            return (PAGE_SIZE, self.length, False)
+
+        def prefill(self, results, chunk_size = None):
+            if self.generating:
+                return
+            self.chunks.append(chunk_size)
+            if self.sequences[0].kv_position == 0:
+                self.sequences[0].kv_position = PAGE_SIZE
+            else:
+                self.sequences[0].kv_position = self.length
+                self.generating = True
+
+    # Within shared_chunk_size=512: 256 + 128 = 384 <= 512 -> finishes tail in the same iteration.
+    gen_job = BatchStubJob("g", True, 512)
+    fit = SplitStubJob("fit", False, 384)
+    g1, _ = make_generator([gen_job, fit], shared_chunk_size = 512, prefill_cooldown = 0)
+    g1.max_batch_size = 16
+    g1.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    run(g1, 1)
+    assert fit.generating is True and fit.chunks == [512, 512]
+
+    # Exceeding shared_chunk_size=512: 256 + 300 = 556 > 512 -> defers tail to next iteration.
+    gen_job2 = BatchStubJob("g2", True, 512)
+    over = SplitStubJob("over", False, 556)
+    g2, _ = make_generator([gen_job2, over], shared_chunk_size = 512, prefill_cooldown = 0)
+    g2.max_batch_size = 16
+    g2.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+    run(g2, 1)
+    assert over.generating is False and over.sequences[0].kv_position == PAGE_SIZE and over.chunks == [512]
+
+
 def test_cooldown_spaces_prefill_passes_between_generation_steps():
     a, b = StubJob("a", True), StubJob("b", False)
     g, counts = make_generator([a, b], prefill_cooldown = 2)

@@ -218,6 +218,7 @@ class Sequence:
         self.kv_position = 0
         self.page_hashes = None
         self.max_cached_pages = None
+        self.kv_prefix_pages = 0
         self.new_unique_pages = 0
         self.allocated_pages = None
         self.block_index_tensor = None
@@ -291,6 +292,15 @@ class Sequence:
         # Allocate pages in KV cache, limit prefix caching to available recurrent states
         self.allocated_pages, self.kv_position, cached_pages, non_sequential_pages = \
             pagetable.allocate_pages(page_hashes, new_unique_pages, recurrent_pages, protected_hashes, restore_limit)
+
+        # Leading full prompt pages whose KV already matched in VRAM (before capping to recurrent checkpoints).
+        kv_prefix_pages = 0
+        for page in self.allocated_pages[:len(page_hashes)]:
+            if getattr(page, "kv_position", 0) == PAGE_SIZE:
+                kv_prefix_pages += 1
+            else:
+                break
+        self.kv_prefix_pages = max(kv_prefix_pages, cached_pages)
 
         # A page's hash fixes its whole chain, so every sequence that claims the page computes the same flag
         for i, page in enumerate(self.allocated_pages):

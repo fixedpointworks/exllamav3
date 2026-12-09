@@ -1601,15 +1601,20 @@ class Job:
                     self.cached_tokens += best_match
                     progress += best_match
 
-            # For recurrent models, do a separate forward pass for the last page to get the latest possible checkpoint.
-            # Skip this split for multimodal jobs: their tail page lies after unique image embeddings and is
-            # rarely reused across requests, while splitting doubles full-model prefill passes and adds a D2H copy.
+            # For recurrent models, pause at a page boundary to stash a reusable checkpoint:
+            # - Text-only jobs: last full prompt page.
+            # - Multimodal jobs: the shared text prefix before the first image (mm_first_page), or any deeper
+            #   full-page prefix whose KV pages already matched in VRAM (proven reuse of a prefix image such as
+            #   a reference sheet or example image). Unique post-image tail pages are still not split.
             recurrent_last_page = False
-            if self.generator.recurrent_cache is not None and not self.embeddings:
-                seqlen = len(seq.sequence_ids) - 1
-                last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
-                if prefill_start < last_page_b <= prefill_end:
-                    prefill_end = last_page_b
+            if self.generator.recurrent_cache is not None:
+                if not self.embeddings:
+                    seqlen = len(seq.sequence_ids) - 1
+                    cp_target = seqlen // PAGE_SIZE * PAGE_SIZE
+                else:
+                    cp_target = self._mm_checkpoint_pos(seq)
+                if prefill_start < cp_target <= prefill_end:
+                    prefill_end = cp_target
                     recurrent_last_page = True
                     prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
 
@@ -1849,11 +1854,14 @@ class Job:
             return None
 
         recurrent_last_page = False
-        if self.generator.recurrent_cache is not None and not self.embeddings:
-            seqlen = len(seq.sequence_ids) - 1
-            last_page_b = seqlen // PAGE_SIZE * PAGE_SIZE
-            if prefill_start < last_page_b <= prefill_end:
-                prefill_end = last_page_b
+        if self.generator.recurrent_cache is not None:
+            if not self.embeddings:
+                seqlen = len(seq.sequence_ids) - 1
+                cp_target = seqlen // PAGE_SIZE * PAGE_SIZE
+            else:
+                cp_target = self._mm_checkpoint_pos(seq)
+            if prefill_start < cp_target <= prefill_end:
+                prefill_end = cp_target
                 recurrent_last_page = True
 
         if prefill_end <= prefill_start:
@@ -2070,6 +2078,19 @@ class Job:
                     self.held_text += id_to_piece[tid]
                 self.held_tokens.append(torch.tensor([self._prefill_forced_prefix], dtype = torch.long))
                 self.new_tokens += len(self._prefill_forced_prefix)
+
+
+    def _mm_checkpoint_pos(self, seq) -> int:
+        """
+        Page-aligned recurrent checkpoint target for a multimodal prompt: the last full text page before
+        the first image, or a deeper full-page prefix whose KV pages already matched in VRAM.
+        """
+        target = (getattr(seq, "mm_first_page", None) or 0) * PAGE_SIZE
+        caps = getattr(getattr(self.generator, "model", None), "caps", None) or {}
+        if caps.get("atomic_mm_prefill") or caps.get("mm_exact_chunks"):
+            return target
+        kv_prefix_end = getattr(seq, "kv_prefix_pages", 0) * PAGE_SIZE
+        return max(target, kv_prefix_end)
 
 
     def is_checkpoint_boundary(self, override_interval = None):
