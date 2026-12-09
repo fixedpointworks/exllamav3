@@ -2543,9 +2543,9 @@ class Generator:
                 if (
                     draft_rows_list is not None
                     and len(job.filters) == 1
-                    and isinstance(job.filters[0], LLGuidanceFilter)
+                    and type(job.filters[0]) is LLGuidanceFilter
                     and job.filters[0].is_active
-                    and job.filters[0].trigger_token is None
+                    and not job.filters[0].is_completed()
                     and job.filters[0].use_background_worker()
                     and len(job.sequences) == 1
                     and job.checkpoint is None
@@ -2761,7 +2761,7 @@ class Generator:
                     and b - a == 1
                     and job.checkpoint is None
                     and job.forced_ids is None
-                    and job.new_tokens >= job.min_new_tokens
+                    and job.new_tokens >= max(0, job.min_new_tokens)
                     and not getattr(job.sampler, "is_stateful", True)
                 )
                 if not can_stage_first:
@@ -2769,13 +2769,27 @@ class Generator:
                 dev_spec = spec_llg_masks.get(id(job))
                 if dev_spec is not None:
                     stage_n = min(W, dev_spec.shape[0])
+                elif (
+                    not any(f.is_active for f in job.filters)
+                    and not job.sampler.reqs_past_ids
+                    and not getattr(job.sampler, "is_stateful", True)
+                ):
+                    triggers = {f.trigger_token for f in job.filters if f.trigger_token is not None}
+                    if not triggers:
+                        stage_n = W
+                    elif (
+                        draft_rows_list is not None
+                        and all(type(f) is LLGuidanceFilter or type(f).feed is Filter.feed for f in job.filters)
+                    ):
+                        stage_n = 1
+                        for tok in draft_rows_list[a]:
+                            if stage_n >= W or tok in triggers:
+                                break
+                            stage_n += 1
+                    else:
+                        stage_n = 1
                 else:
-                    batchable = (
-                        not any(f.is_active or f.trigger_token is not None for f in job.filters)
-                        and not job.sampler.reqs_past_ids
-                        and not getattr(job.sampler, "is_stateful", True)
-                    )
-                    stage_n = W if batchable else 1
+                    stage_n = 1
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
                 staged = []

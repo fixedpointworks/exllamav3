@@ -65,12 +65,24 @@ class _MiniTokenizer:
         flat = ids.view(-1).tolist()
         return ["".join(self._pieces[i] for i in flat)]
 
+    def get_tokens_with_prefix_id(self, prefix_token):
+        return [prefix_token[0].item()]
+
 
 SCHEMA = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}
 
 
-def _make_filter(tok: _MiniTokenizer, eos_after_completed: bool = True) -> LLGuidanceFilter:
-    return LLGuidanceFilter(tok, json_schema = SCHEMA, eos_after_completed = eos_after_completed)
+def _make_filter(
+    tok: _MiniTokenizer,
+    eos_after_completed: bool = True,
+    trigger_token: int | None = None,
+) -> LLGuidanceFilter:
+    return LLGuidanceFilter(
+        tok,
+        trigger_token = trigger_token,
+        json_schema = SCHEMA,
+        eos_after_completed = eos_after_completed,
+    )
 
 
 def test_speculative_logit_masks_parity_and_rollback():
@@ -125,6 +137,9 @@ def _run_iterate_gen_pair(
     banned_strings: list[str] | None = None,
     seed: int = 1234,
     pre_feed: list[int] | None = None,
+    trigger_token: int | None = None,
+    filter_factory = None,
+    initial_new_tokens: int | None = None,
 ):
     """Run one iterate_gen() verification window under batched and serial modes and return both outcomes."""
     W = 1 + len(draft_list)
@@ -171,10 +186,19 @@ def _run_iterate_gen_pair(
             g._stage_arena = lambda rows, width, with_positions: (None, (None, None, None))
             g._upload_arena = lambda arena, rows, width, with_positions, params: None
             g._staging = lambda name, rows, width = None, dtype = torch.int32: torch.empty(rows, width, dtype = dtype)
-            g._sync_verify_pass = lambda dev: torch.cuda.synchronize(dev) if dev.type == "cuda" else None
+            sync_done = [False]
+            def _tracked_sync(dev):
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                sync_done[0] = True
+            g._sync_verify_pass = _tracked_sync
             monkeypatch.setattr(gen_mod.ext, "generator_stage_decode", lambda *args: None)
 
-            flt = _make_filter(tok, eos_after_completed = eos_after_completed)
+            flt = (
+                filter_factory(tok)
+                if filter_factory is not None
+                else _make_filter(tok, eos_after_completed = eos_after_completed, trigger_token = trigger_token)
+            )
             for t in (pre_feed or []):
                 flt.feed(t)
             get_mask_calls = [0]
@@ -183,6 +207,13 @@ def _run_iterate_gen_pair(
                 get_mask_calls[0] += 1
                 return orig_get_mask()
             flt.get_next_logit_mask = counted_get_mask
+            spec_mask_calls = [0]
+            if hasattr(flt, "speculative_logit_masks"):
+                orig_spec_mask = flt.speculative_logit_masks
+                def counted_spec_mask(draft_ids):
+                    spec_mask_calls[0] += 1
+                    return orig_spec_mask(draft_ids)
+                flt.speculative_logit_masks = counted_spec_mask
 
             sampler = sampler_factory() if sampler_factory is not None else ArgmaxSampler()
             prompt = torch.tensor([[tok.bos_token_id]], dtype = torch.long)
@@ -206,6 +237,10 @@ def _run_iterate_gen_pair(
             job.time_enqueue = 0.0
             job.time_first_prefill = 0.0
             job.time_first_token = 0.0
+            if initial_new_tokens is not None:
+                job.new_tokens = initial_new_tokens
+                if initial_new_tokens < 0:
+                    job.prefix_token = torch.tensor([tok.id("a")], dtype = torch.long)
             flt.attach(job)
 
             # Minimal allocated page for cache rewind/advance inside iterate_gen
@@ -222,6 +257,14 @@ def _run_iterate_gen_pair(
             seq.block_index_tensor = torch.zeros((1,), dtype = torch.int32)
             seq.kv_position = 0  # prompt len == 1 => kv_position == len - 1 => is_prefill_done() True
 
+            pass2_receive_logits = [0]
+            orig_receive_logits = job.receive_logits
+            def _tracked_receive_logits(*args, **kwargs):
+                if sync_done[0]:
+                    pass2_receive_logits[0] += 1
+                return orig_receive_logits(*args, **kwargs)
+            job.receive_logits = _tracked_receive_logits
+
             g.active_jobs = [job]
             results = []
             draft_t = torch.tensor([draft_list], dtype = torch.long)
@@ -237,6 +280,8 @@ def _run_iterate_gen_pair(
                 "filter_active": flt.is_active,
                 "filter_completed": flt.is_completed(),
                 "get_mask_calls": get_mask_calls[0],
+                "spec_mask_calls": spec_mask_calls[0],
+                "pass2_receive_logits": pass2_receive_logits[0],
                 "results_eos": [r.get("eos_reason") for r in results if r.get("eos")],
                 "sampler": sampler,
             }
@@ -474,3 +519,141 @@ def test_speculative_llg_drains_worker_on_forward_and_sync_filter_errors(monkeyp
         assert torch.equal(flt.get_next_logit_mask(), before)
     finally:
         pool.shutdown(wait = True)
+
+
+def test_speculative_llg_active_with_trigger_token(monkeypatch, device):
+    """Once a triggered LLGuidanceFilter (e.g. post-</think>) is active, speculative pre-masking runs."""
+    tok = _MiniTokenizer()
+    trig = tok.id("x")
+
+    # 1. Active triggered filter: full draft accept uses speculative_logit_masks and skips serial masks
+    draft = tok.encode_pieces('{"a')
+    pref = tok.encode_pieces('{"a"')
+    batched, serial = _run_iterate_gen_pair(
+        monkeypatch, device, tok, draft, pref,
+        trigger_token = trig,
+        pre_feed = [trig],
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched[k] == serial[k]
+    assert batched["spec_mask_calls"] == 1
+    assert batched["get_mask_calls"] == 0
+    assert batched["pass2_receive_logits"] == 0
+
+    # 2. Grammar completes (eos_after_completed=False) and a later draft token re-triggers in the same window
+    draft2 = tok.encode_pieces("}x{")
+    pref2 = tok.encode_pieces("}x{\"")
+    batched2, serial2 = _run_iterate_gen_pair(
+        monkeypatch, device, tok, draft2, pref2,
+        eos_after_completed = False,
+        trigger_token = trig,
+        pre_feed = [trig] + tok.encode_pieces('{"a":1'),
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched2[k] == serial2[k]
+    assert batched2["spec_mask_calls"] == 1
+    assert batched2["filter_active"] is True
+
+
+def test_dormant_triggered_filter_batch_staging(monkeypatch, device):
+    """Dormant triggered filters batch-stage while no draft token equals trigger_token, and stop at trigger_token."""
+    tok = _MiniTokenizer()
+    trig = tok.id("x")
+
+    # 1. Draft has no trigger_token -> all W positions staged in Pass 1 (0 Pass-2 receive_logits calls)
+    draft = tok.encode_pieces("abc")
+    pref = tok.encode_pieces("abc1")
+    batched, serial = _run_iterate_gen_pair(
+        monkeypatch, device, tok, draft, pref,
+        trigger_token = trig,
+        sampler_factory = lambda: CategoricalSampler(temperature = 0.8),
+        seed = 77,
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched[k] == serial[k]
+    assert batched["pass2_receive_logits"] == 0
+    assert batched["filter_active"] is False
+
+    # 2. Draft has no trigger_token, but target unexpectedly emits trigger_token at pos 0 -> rejects cleanly
+    batched_u, serial_u = _run_iterate_gen_pair(
+        monkeypatch, device, tok, tok.encode_pieces("abc"), tok.encode_pieces("xbc1"),
+        trigger_token = trig,
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched_u[k] == serial_u[k]
+    assert batched_u["filter_active"] is True
+    assert batched_u["pass2_receive_logits"] == 0
+
+    # 3. Draft contains trigger_token at draft[1], and post-trigger logits prefer illegal 'b':
+    #    Pass 1 must stop at stage_n=2 (pos 0..1), and Pass 2 must sample pos 2..3 serially under constraint.
+    draft_t = tok.encode_pieces("ax{")
+    pref_t = tok.encode_pieces("axbb")
+    batched_t, serial_t = _run_iterate_gen_pair(
+        monkeypatch, device, tok, draft_t, pref_t,
+        trigger_token = trig,
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched_t[k] == serial_t[k]
+    assert batched_t["filter_active"] is True
+    assert batched_t["get_mask_calls"] == 2
+    assert batched_t["pass2_receive_logits"] == 2
+    assert batched_t["ids"][-2:] == tok.encode_pieces('{"')
+
+
+def test_custom_llg_subclasses_and_negative_min_new_tokens_fall_back(monkeypatch, device):
+    """Subclasses overriding feed() or get_next_logit_mask(), and token-healing negative new_tokens, stay serial."""
+    tok = _MiniTokenizer()
+    trig = tok.id("x")
+
+    class _CustomFeedLLG(LLGuidanceFilter):
+        def feed(self, token: int) -> bool:
+            return super().feed(token)
+
+    # Active subclass with overridden feed() skips speculative_logit_masks
+    batched_a, serial_a = _run_iterate_gen_pair(
+        monkeypatch, device, tok, tok.encode_pieces('{"a'), tok.encode_pieces('{"a"'),
+        pre_feed = [trig],
+        filter_factory = lambda t: _CustomFeedLLG(t, trigger_token = trig, json_schema = SCHEMA, eos_after_completed = True),
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched_a[k] == serial_a[k]
+    assert batched_a["spec_mask_calls"] == 0
+
+    # Active subclass overriding get_next_logit_mask() to ban a grammar-legal token ('1') must not be bypassed
+    ban_id = tok.id("1")
+    class _ExtraMaskLLG(LLGuidanceFilter):
+        def get_next_logit_mask(self):
+            bm = super().get_next_logit_mask().clone()
+            bm[0, ban_id >> 5] &= ~(1 << (ban_id & 31))
+            return bm
+
+    batched_m, serial_m = _run_iterate_gen_pair(
+        monkeypatch, device, tok, tok.encode_pieces("1}"), tok.encode_pieces("1}a"),
+        trigger_token = trig,
+        pre_feed = [trig] + tok.encode_pieces('{"a":'),
+        filter_factory = lambda t: _ExtraMaskLLG(t, trigger_token = trig, json_schema = SCHEMA, eos_after_completed = True),
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched_m[k] == serial_m[k]
+    assert batched_m["spec_mask_calls"] == 0
+    assert ban_id not in batched_m["ids"]
+
+    # Dormant subclass with overridden feed() stages only pos 0
+    batched_d, serial_d = _run_iterate_gen_pair(
+        monkeypatch, device, tok, tok.encode_pieces("abc"), tok.encode_pieces("abc1"),
+        filter_factory = lambda t: _CustomFeedLLG(t, trigger_token = trig, json_schema = SCHEMA, eos_after_completed = True),
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched_d[k] == serial_d[k]
+    assert batched_d["pass2_receive_logits"] == 3
+
+    # Token healing: new_tokens == min_new_tokens == -1 must not batch-stage any position
+    batched_h, serial_h = _run_iterate_gen_pair(
+        monkeypatch, device, tok, tok.encode_pieces("abc"), tok.encode_pieces("abc1"),
+        trigger_token = trig,
+        min_new_tokens = -1,
+        initial_new_tokens = -1,
+    )
+    for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
+        assert batched_h[k] == serial_h[k]
+    assert batched_h["pass2_receive_logits"] == 4
