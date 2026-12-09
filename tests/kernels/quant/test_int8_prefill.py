@@ -1,3 +1,4 @@
+import os
 import pytest
 import torch
 
@@ -236,6 +237,11 @@ def test_linear_exl3_int8_prefill_e2e(monkeypatch, K, out_dtype, mode, force_sli
     y_fp16 = layer.reconstruct_hgemm(x, out_dtype)
 
     monkeypatch.setattr(exl3_mod, "int8_prefill_mode", mode)
+    if K > 5.0:
+        if "EXL3_INT8_PREFILL_MAX_K" not in os.environ:
+            assert exl3_mod.int8_prefill_max_k == 5.0
+            assert not layer.can_int8_prefill(m, {})
+        monkeypatch.setattr(exl3_mod, "int8_prefill_max_k", K)
     assert layer.can_int8_prefill(m, {})
     y_int8 = layer.reconstruct_hgemm(x, out_dtype)
 

@@ -19,7 +19,7 @@ no_fused_reconstruct = os.environ.get("EXL3_NO_FUSED_RECONSTRUCT", "0") != "0"
 #   1: custom mma.m16n8k32 GEMM with fused output Hadamard epilogue (default on CUDA sm_80+, zero int32 scratch)
 #   2: cublasLtMatmul INT8->INT32 + separate Hadamard dequant (for A/B comparison)
 int8_prefill_mode = INT8_PREFILL_MODE
-int8_prefill_max_k = float(os.environ.get("EXL3_INT8_PREFILL_MAX_K", "8"))
+int8_prefill_max_k = float(os.environ.get("EXL3_INT8_PREFILL_MAX_K", "5"))
 
 class LinearEXL3:
 

@@ -654,7 +654,7 @@ static float single_expert_int8_max_k()
     if (v < 0.0f)
     {
         const char* e = std::getenv("EXL3_INT8_PREFILL_MAX_K");
-        v = (e && *e) ? (float) std::atof(e) : 8.0f;
+        v = (e && *e) ? (float) std::atof(e) : 5.0f;
     }
     return v;
 }
