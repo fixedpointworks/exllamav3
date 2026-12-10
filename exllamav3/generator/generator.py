@@ -2125,7 +2125,10 @@ class Generator:
             inv_freq = torch.zeros((bsz, max_end, d), dtype = batch_items[0][0].alt_rope_freqs.dtype)
             for i, (job, start, end, _) in enumerate(batch_items):
                 freqs = job.alt_rope_freqs[0] if job.alt_rope_freqs.dim() == 3 else job.alt_rope_freqs
-                inv_freq[i, start:end].copy_(freqs[start:end])
+                # Include the leading partial QSA pool's start slot so pooled keys read valid MRoPE freqs.
+                qsa_cr = getattr(getattr(getattr(self, "model", None), "config", None), "indexer_compress_ratio", 4) or 4
+                pool_start = (start // qsa_cr) * qsa_cr
+                inv_freq[i, pool_start:end].copy_(freqs[pool_start:end])
         else:
             inv_freq = None
 
@@ -2303,6 +2306,9 @@ class Generator:
                     if c_rs != lead_rs:
                         continue
                     if not self._can_mix_mrope and (c_job.alt_rope_freqs is not None) != lead_mrope:
+                        continue
+                    qsa_cr = getattr(getattr(getattr(self, "model", None), "config", None), "indexer_compress_ratio", 4) or 4
+                    if (lead_mrope or c_job.alt_rope_freqs is not None) and (lead_s % qsa_cr != 0 or c_s % qsa_cr != 0):
                         continue
                     if packed_tok + c_rem > budget:
                         continue

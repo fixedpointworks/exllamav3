@@ -140,34 +140,53 @@ class QSAIndexer(Module):
 
     def project(self, x: torch.Tensor, rope, params: dict, position: int = 0):
         """
-        x: (bsz, seq, hidden); queries roped in-kernel at position + token index (sin/cos
-        computed on the fly from inv_freq -- no cached tables). Returns (q (bsz, seq, n_heads,
+        x: (bsz, seq, hidden); queries roped in-kernel at position + token index (or MRoPE
+        inv_freq / positions / position_ids from params). Returns (q (bsz, seq, n_heads,
         head_dim) normed + roped, raw_k (bsz, seq, head_dim) unnormed/unroped -- this is what
         the indexer key cache stores).
         """
+        from ..util.tensor import get_for_device
         bsz, seq, _ = x.shape
+        dev = x.device
         qk = self.index_qk_proj.forward(x.contiguous(), params)
         q, raw_k = qk.split([self.n_heads * self.head_dim, self.head_dim], dim = -1)
         q = self.q_layernorm.forward(q.reshape(bsz, seq, self.n_heads, self.head_dim).contiguous(), params)
-        rope.apply(q, None, position, None, None, True)
+        inv_freq = get_for_device(params, "inv_freq", dev, None)
+        positions = get_for_device(params, "positions", dev, None)
+        position_ids = get_for_device(params, "position_ids", dev, None)
+        pos = params.get("position", 0) if position == 0 else position
+        rope.apply(q, None, pos, positions, position_ids, True, inv_freq = inv_freq)
         return q, raw_k
 
     def pool_keys(self, raw_k: torch.Tensor, rope, params: dict):
         """
         raw_k: (bsz, total_len, head_dim) full raw key history. Returns pooled block keys
         (bsz, num_blocks, head_dim): fp32 mean over each complete block, normed, roped in-kernel
-        at the block START position (a stride-cr position_ids ramp).
+        at the block START position (using MRoPE inv_freq / positions from params when present).
         """
+        from ..util.tensor import get_for_device
         bsz, total, dk = raw_k.shape
+        dev = raw_k.device
         cr = self.compress_ratio
         nb = total // cr
         if nb == 0:
             return raw_k.new_zeros((bsz, 0, dk))
         pooled = raw_k[:, : nb * cr].view(bsz, nb, cr, dk).float().mean(dim = 2).to(raw_k.dtype)
         pooled = self.k_layernorm.forward(pooled, params)
-        starts = (torch.arange(nb, dtype = torch.int32, device = raw_k.device) * cr) \
+        inv_freq = get_for_device(params, "inv_freq", dev, None)
+        positions = get_for_device(params, "positions", dev, None)
+        starts = (torch.arange(nb, dtype = torch.int32, device = dev) * cr) \
             .unsqueeze(0).expand(bsz, nb).contiguous()
-        rope.apply(pooled.view(bsz, nb, 1, dk), None, 0, None, starts, True)
+        if inv_freq is not None and inv_freq.dim() > 1:
+            rope.apply(pooled.view(bsz, nb, 1, dk), None, 0, None, starts, True, inv_freq = inv_freq)
+        elif positions is not None:
+            starts = (starts + positions.to(dtype = torch.int32, device = dev).unsqueeze(1)).contiguous()
+            rope.apply(pooled.view(bsz, nb, 1, dk), None, 0, None, starts, True)
+        else:
+            pos0 = params.get("position", 0)
+            if pos0:
+                starts = (starts + pos0).contiguous()
+            rope.apply(pooled.view(bsz, nb, 1, dk), None, 0, None, starts, True)
         return pooled
 
     def project_ref(self, x: torch.Tensor, cos_q: torch.Tensor, sin_q: torch.Tensor, params: dict):
@@ -525,15 +544,19 @@ class QSAIndexer(Module):
         cache_seqlens_cpu: torch.Tensor,
         params: dict,
         seqlens: torch.Tensor | None = None,
+        position: int | None = None,
+        positions: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inv_freq: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Project the current tokens, write raw keys into the paged plane, (re)pool the blocks the
         chunk touches. Returns the roped indexer queries (bsz, seq, n_heads, head_dim) for
         selection (a reused static, valid until the next call). The BC graph's plane kernels,
-        JIT-launched: fused qk GEMM -> split + q RMS norm -> in-place partial rope with the
-        device cache lengths as positions -> raw append -> pool update. No rope-table gathers,
-        no per-layer H2D copy of the positions, no index arithmetic in torch. The pool kernel
-        also writes the chunk's trailing incomplete pool (never selected; rebuilt once complete).
+        JIT-launched: fused qk GEMM -> split + q RMS norm -> in-place partial rope (honoring
+        MRoPE inv_freq tables and multimodal decode positions) -> raw append -> pool update.
+        The pool kernel also writes the chunk's trailing incomplete pool (never selected; rebuilt
+        once complete).
         """
         from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel
         from .attention_fn.mla_triton import _mla_plane_update_kernel
@@ -546,6 +569,17 @@ class QSAIndexer(Module):
             seqlens = get_for_device(params, "cache_seqlens", dev, None)
         if seqlens is None or seqlens.dtype != torch.int32:
             seqlens = cache_seqlens_cpu.to(device = dev, dtype = torch.int32)
+        if position is None:
+            position = params.get("position", 0)
+        if positions is None:
+            positions = get_for_device(params, "positions", dev, None)
+        if position_ids is None:
+            position_ids = get_for_device(params, "position_ids", dev, None)
+        if inv_freq is None:
+            inv_freq = get_for_device(params, "inv_freq", dev, None)
+        use_inv_table = inv_freq is not None and inv_freq.dim() > 1
+        if use_inv_table and not inv_freq.is_contiguous():
+            inv_freq = inv_freq.contiguous()
         bt = block_table if block_table.dtype == torch.int32 else block_table.int()
         bt = bt.contiguous()
         npr = bt.shape[1]
@@ -570,32 +604,59 @@ class QSAIndexer(Module):
                     kraw_s = kraw[:, s0:s1]
                     bt_s = bt[seg_i:seg_i + 1]
                     cs_s = seqlens[seg_i:seg_i + 1]
-                    rope.apply(q_s, None, 0, cs_s, None, True)
+                    if use_inv_table:
+                        pids_s = position_ids[:, s0:s1].contiguous() if position_ids is not None else \
+                            torch.arange(s0, s1, dtype = torch.int32, device = dev).unsqueeze(0)
+                        rope.apply(q_s, None, 0, None, pids_s, True, inv_freq = inv_freq)
+                        start_i = int(cache_seqlens_cpu[seg_i].item())
+                        assert start_i % cr == 0, \
+                            f"QSAIndexer packed_prefill with MRoPE requires start ({start_i}) divisible by {cr}"
+                        pool_inv_freq = inv_freq
+                        pool_pos = cs_s
+                        pool_pos_bias = s0 - start_i
+                    else:
+                        if position_ids is not None:
+                            pids_s = position_ids[:, s0:s1].contiguous()
+                            rope.apply(q_s, None, 0, None, pids_s, True)
+                        else:
+                            pos_s = positions[seg_i:seg_i + 1] if positions is not None else cs_s
+                            rope.apply(q_s, None, 0, pos_s, None, True)
+                        pool_inv_freq = rope.inv_freq
+                        pool_pos = positions[seg_i:seg_i + 1] if positions is not None else cs_s
+                        pool_pos_bias = 0
                     _mla_plane_update_kernel[(seg_len,)](
                         kraw_s, layer.raw_k, bt_s, cs_s, npr, seg_len,
                         page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
                     )
                     _qsa_pool_update_kernel[(1, seg_len // cr + 1)](
                         layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
-                        rope.inv_freq, bt_s, cs_s, npr, seg_len,
+                        pool_inv_freq, bt_s, cs_s, npr, seg_len,
+                        pool_pos, 0, pool_pos_bias,
                         page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
                         attn_factor = float(rope.attn_factor),
                         eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
+                        INV_FREQ_TABLE = 1 if use_inv_table else 0,
                     )
             else:
-                rope.apply(q, None, 0, seqlens, None, True)
+                q_positions = positions if (positions is not None or position_ids is not None) else seqlens
+                rope.apply(q, None, position, q_positions, position_ids, True, inv_freq = inv_freq)
                 _mla_plane_update_kernel[(R,)](
                     kraw, layer.raw_k, bt, seqlens, npr, seqlen,
                     page_size = page_size, D = dk, DST_D = 0, DST_OFF = 0,
                 )
+                pool_inv_freq = inv_freq if use_inv_table else rope.inv_freq
+                pool_inv_stride = (inv_freq.shape[-2] * inv_freq.shape[-1]) if (use_inv_table and inv_freq.dim() == 3) else 0
+                pool_pos = positions if (positions is not None and not use_inv_table) else seqlens
                 # MAXPOOLS is documentation of the grid height only (unused in the body); a fixed
                 # value keeps one compile across chunk lengths
                 _qsa_pool_update_kernel[(bsz, seqlen // cr + 1)](
                     layer.raw_k.view(-1, dk), layer.pooled.view(-1, dk), self._norm_w_half("k", dev),
-                    rope.inv_freq, bt, seqlens, npr, seqlen,
+                    pool_inv_freq, bt, seqlens, npr, seqlen,
+                    pool_pos, pool_inv_stride, 0,
                     page_size = page_size, P = cr, D = dk, ROPE_R = 2 * rope.inv_freq.numel(),
                     attn_factor = float(rope.attn_factor),
                     eps = float(self.k_layernorm.rms_norm_eps), MAXPOOLS = 1,
+                    INV_FREQ_TABLE = 1 if use_inv_table else 0,
                 )
         return q
 

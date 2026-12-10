@@ -72,16 +72,19 @@ def _qsa_stage_kernel(
         tl.store(k_out + row * D + offs, x)
 
 
-@triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
+@triton.jit(do_not_specialize = ["num_pages_per_row", "append_len", "inv_freq_stride", "inv_freq_pos_bias"])
 def _qsa_pool_update_kernel(
     raw_plane,           # flat (pages * page_size, D) fp16 raw indexer keys
     pool_plane,          # flat (pages * page_size // P, D) fp16 pooled keys
     k_norm_w,            # (D,) fp16
-    inv_freq,            # (ROPE_R // 2,) fp32
+    inv_freq,            # (ROPE_R // 2,) fp32, or (bsz, T, ROPE_R // 2) / (T, ROPE_R // 2) when INV_FREQ_TABLE=1
     block_table,         # (bsz, num_pages_per_row) i32
     cache_seqlens,       # (bsz,) i32, pre-append counts
     num_pages_per_row,
     append_len,
+    positions,           # (bsz,) i32, rope start position per row (equals cache_seqlens when unshifted)
+    inv_freq_stride,     # i32: row stride in elements for 3D inv_freq table (T * HALF), 0 for 2D/1D
+    inv_freq_pos_bias,   # i32: bias added to (pool * P) when indexing inv_freq table (packed prefill)
     page_size: tl.constexpr,
     P: tl.constexpr,
     D: tl.constexpr,
@@ -89,6 +92,7 @@ def _qsa_pool_update_kernel(
     attn_factor: tl.constexpr,
     eps: tl.constexpr,
     MAXPOOLS: tl.constexpr,      # grid height: append_len // P + 1
+    INV_FREQ_TABLE: tl.constexpr = 0,
 ):
     """(Re)build the pooled keys of the blocks touched by this append: fp32 mean of the
     present raw keys, RMS norm (+1 constant bias), partial NEOX rope at the block start.
@@ -155,9 +159,18 @@ def _qsa_pool_update_kernel(
     y_lo = (m_lo * rstd * (tl.load(k_norm_w + offs_h).to(tl.float32) + 1.0)).to(tl.float16)
     y_hi = (m_hi * rstd * (tl.load(k_norm_w + HALF + offs_h).to(tl.float32) + 1.0)).to(tl.float16)
 
-    # Partial NEOX rope at the block start: pair (d, d + HALF) shares frequency d
-    pos_f = (pool * P).to(tl.float32)
-    fr = tl.load(inv_freq + offs_h) * pos_f
+    # Partial NEOX rope at the block start: pair (d, d + HALF) shares frequency d.
+    # For MRoPE prefill (INV_FREQ_TABLE=1), read the precomputed per-token frequency row at
+    # pool * P; for 1D RoPE / multimodal decode, apply per-row shift (positions[b] - pos0).
+    if INV_FREQ_TABLE:
+        tbl_pos = pool * P + inv_freq_pos_bias
+        fr = tl.load(
+            inv_freq + b.to(tl.int64) * inv_freq_stride + tbl_pos.to(tl.int64) * HALF + offs_h
+        )
+    else:
+        rope_shift = tl.load(positions + b) - pos0
+        pos_f = (pool * P + rope_shift).to(tl.float32)
+        fr = tl.load(inv_freq + offs_h) * pos_f
     cosv = (tl.cos(fr) * attn_factor).to(tl.float16)
     sinv = (tl.sin(fr) * attn_factor).to(tl.float16)
     r_lo = y_lo * cosv - y_hi * sinv

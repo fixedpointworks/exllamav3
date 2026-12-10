@@ -621,12 +621,14 @@ class BCAttn:
         k_pool_update = _compile_kernel(dev, _qsa_pool_update_kernel,
             {"raw_plane": "*fp16:16", "pool_plane": "*fp16:16", "k_norm_w": "*fp16:16",
              "inv_freq": "*fp32:16", "block_table": "*i32:16", "cache_seqlens": "*i32",
-             "num_pages_per_row": "i32", "append_len": "i32"}
+             "num_pages_per_row": "i32", "append_len": "i32",
+             "positions": "*i32", "inv_freq_stride": "i32", "inv_freq_pos_bias": "i32"}
             | {n: "constexpr" for n in (
-                "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS")},
+                "page_size", "P", "D", "ROPE_R", "attn_factor", "eps", "MAXPOOLS", "INV_FREQ_TABLE")},
             dict(page_size = PAGE_SIZE, P = cr, D = Di, ROPE_R = rotate_dims,
                  attn_factor = float(rope.attn_factor),
-                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1), 2, 1,
+                 eps = float(idx.k_layernorm.rms_norm_eps), MAXPOOLS = q_len // cr + 1,
+                 INV_FREQ_TABLE = 0), 2, 1,
             pointer_range_32 = pr32)
 
         wts = scores = pool_idx = indices = dsa_arr = None
@@ -742,6 +744,8 @@ class BCAttn:
         # other shapes fall back to the eager path, which maintains the planes identically
         regime, t_total = 0, 0
         if self.qsa:
+            if inv_freq is not None and inv_freq.dim() > 1:
+                return None
             assert host_seqlens is not None, "BC_Attention: QSA step requires host seqlens"
             t_total = int(host_seqlens.max().item()) + q_len
             if t_total > self.qsa_threshold:

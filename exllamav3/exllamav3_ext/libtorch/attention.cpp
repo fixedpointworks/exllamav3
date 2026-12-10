@@ -896,6 +896,7 @@ void BC_Attention::run_gr
             }
         }
         {
+            void* qsa_pos_ptr = positions ? (void*) positions.value().data_ptr() : (void*) cache_seqlens.data_ptr();
             std::vector<void*> args =
             {
                 (void*) qsa_raw_plane.data_ptr(),
@@ -906,6 +907,9 @@ void BC_Attention::run_gr
                 (void*) cache_seqlens.data_ptr(),
                 (void*) (intptr_t) (int) block_table.size(1),
                 (void*) (intptr_t) q_len,
+                qsa_pos_ptr,
+                (void*) (intptr_t) 0,
+                (void*) (intptr_t) 0,
             };
             // grid height = compiled MAXPOOLS = q_len / P + 1
             s.k_qsa_pool_update->launch(bsz, q_len / qsa_cr + 1, 1, args, stream);
@@ -914,6 +918,7 @@ void BC_Attention::run_gr
                 graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_block_table, 4);
                 graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_seqlens, 5);
                 graph->record_param(s.k_qsa_pool_update->handle(), GP_attn_num_pages, 6, 4);
+                graph->record_param(s.k_qsa_pool_update->handle(), GP_rope_positions, 8);
                 graph->record_param(s.k_qsa_pool_update->handle(), GP_end, 0);
             }
         }
@@ -945,7 +950,7 @@ void BC_Attention::run_gr
             const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
             if (multirow)
             {
-                c10::optional<at::Tensor> seq_pos = cache_seqlens;
+                c10::optional<at::Tensor> seq_pos = positions ? positions : c10::optional<at::Tensor>(cache_seqlens);
                 rope_gr(s.qsa_q4, s.qsa_q4, no_k, no_ko, ivf, 0u, seq_pos,
                         no_pids, rope_style, attn_factor, no_n, no_n, norm_eps, 0.0f, 0.0f,
                         0, rotate_dims, 0, graph);
@@ -1332,6 +1337,7 @@ void BC_Attention::run
     // QSA plane stages: qk projection, raw append, pool update
     if (qsa)
     {
+        void* qsa_pos_ptr = positions ? (void*) positions.value().data_ptr() : (void*) cache_seqlens.data_ptr();
         params.emplace_back(GP_gemm_A, xptr);
         params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
@@ -1339,6 +1345,7 @@ void BC_Attention::run
         params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
         params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
+        params.emplace_back(GP_rope_positions, qsa_pos_ptr);
     }
 
     if (qsa && regime == 1)
@@ -1354,9 +1361,10 @@ void BC_Attention::run
             const at::Tensor& ivf = inv_freq_override ? inv_freq_override.value() : inv_freq.value();
             if (multirow)
             {
+                void* qsa_pos_ptr = positions ? (void*) positions.value().data_ptr() : (void*) cache_seqlens.data_ptr();
                 params.emplace_back(GP_rope_inv_freq, (void*) ivf.data_ptr());
                 params.emplace_back(GP_rope_position, (void*) (uintptr_t) 0u);
-                params.emplace_back(GP_rope_positions, (void*) cache_seqlens.data_ptr());
+                params.emplace_back(GP_rope_positions, qsa_pos_ptr);
                 params.emplace_back(GP_rope_position_ids, nullptr);
                 params.emplace_back(GP_rope_pid_stride, (void*) (uintptr_t) 1);
             }

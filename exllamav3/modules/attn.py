@@ -1271,7 +1271,9 @@ class Attention(Module):
                     qsa_max = int(qsa_cs_cpu_sub.max().item())
                     qsa_sparse_sub = qsa_max + dt > self.qsa_indexer.sparse_threshold()
                     qsa_q_idx_sub = self.qsa_indexer.update_planes(
-                        qsa_layer, x_sub, self.rope, block_table, qsa_cs_cpu_sub, params, seqlens = cs_sub,
+                        qsa_layer, x_sub, self.rope, block_table, qsa_cs_cpu_sub, params,
+                        seqlens = cs_sub, position = pos_sub, positions = poss_sub,
+                        position_ids = pids_sub, inv_freq = inv_freq,
                     )
                     mkv_sub = None if qsa_sparse_sub else qsa_max
                     staging_sub = None if qsa_sparse_sub else -(-(self.qsa_indexer.sparse_threshold() + dt) // PAGE_SIZE)
@@ -1295,7 +1297,11 @@ class Attention(Module):
             return out
 
         if self.qsa_indexer is not None:
-            qsa_q_idx = self.qsa_indexer.update_planes(qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params)
+            qsa_q_idx = self.qsa_indexer.update_planes(
+                qsa_layer, x, self.rope, block_table, qsa_seqlens_cpu, params,
+                seqlens = cache_seqlens, position = position, positions = positions,
+                position_ids = position_ids, inv_freq = inv_freq,
+            )
 
         max_kv_len = None
         staging_pages = None
