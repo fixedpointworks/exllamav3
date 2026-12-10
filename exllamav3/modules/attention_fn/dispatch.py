@@ -2,6 +2,7 @@ import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant
 from .common import AttnArgs, AttnFn
 from .bighead_scalar import fn_bighead_scalar_attn
+from .sage_triton import fn_triton_sage_attn_nocache
 from .torch import (
     fn_torch_sdpa_fa2_nocache,
     fn_torch_sdpa_fallback_cache,
@@ -58,6 +59,7 @@ _fns_per_query_qc: list[AttnFn] = [
 _qc_attn = _qc_staging < 2
 
 attn_fns: list[AttnFn] = _fns_triton_fast + [
+    fn_triton_sage_attn_nocache,
     fn_torch_sdpa_fa2_nocache,
     fn_triton_attn_nocache,
     fn_triton_paged_attn,
@@ -184,7 +186,7 @@ def attn_dispatch(
     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
     # and would accept them as cache-less)
     candidates = _fns_qc if q_cache is not None else attn_fns
-    hint_key = "fn_qc" if q_cache is not None else "fn"
+    hint_key = "fn_qc" if q_cache is not None else ("fn" if causal else "fn_nc")
     if args.per_query():
         candidates, hint_key = (_fns_per_query_qc, "fn_pq_qc") if q_cache is not None else (_fns_per_query, "fn_pq")
 

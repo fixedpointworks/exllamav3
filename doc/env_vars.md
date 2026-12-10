@@ -306,6 +306,24 @@ uncached prompt at its last full page. Recommended (`1`) for single-turn serving
 unique prompt tails are rarely reused; leave `0` for multi-turn chat where turn 2 immediately
 extends turn 1's full prompt.
 
+### `EXL3_VISION_SAGE_ATTN` (default: `1`; CUDA `sm_80+`)
+
+Triton INT8-QK / FP16-PV self-attention backend (`fn_triton_sage_attn_nocache`) for non-causal,
+cache-less `head_dim=72` FP16 vision attention on CUDA Ampere and newer. Uses per-row INT8 Q,
+mean-centered per-block INT8 K, and two-level FP16-accumulated PV with guarded per-head scaling
+to avoid `72 -> 128` padding and accelerate large-image encoding (~1.6–2.0× attention speedup).
+Automatically falls back on ROCm, `sm_75`, non-FP16, causal, or cached attention. Set `0` to
+disable and fall back to the remaining cache-less dispatch order (PyTorch FA2 or Triton).
+
+### `EXL3_VISION_W8A16` (default: `1`; CUDA / ROCm)
+
+Online weight-only group-128 symmetric INT8 quantization (`LinearW8A16`) for dense transformer
+block projections (`q/k/v/o` and MLP `up/down`) in Qwen3-VL-family vision towers. Keeps patch
+embeddings, position embeddings, layer norms, and patch mergers in their original precision and
+keeps all activations in FP16, halving vision block weight VRAM (~400 MiB saved on a 27-layer
+tower) with on-the-fly Triton dequantization. Disabled automatically during model conversion
+(`packed_fp16_source`) and tensor-parallel slicing. Set `0` to keep vision block weights in FP16.
+
 ## EXL3 GEMM / GEMV
 
 ### `EXL3_GEMV` (default: `1`)

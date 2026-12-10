@@ -255,49 +255,54 @@ class Qwen3VLVisionModel(Model):
 
         for idx in range(v.depth):
 
-            self.modules += [
-                TransformerBlock(
+            block = TransformerBlock(
+                config = config,
+                key = f"{key_prefix}.blocks.{idx}",
+                layer_idx = idx,
+                attn_norm = LayerNorm(
                     config = config,
-                    key = f"{key_prefix}.blocks.{idx}",
+                    key = f"{key_prefix}.blocks.{idx}.norm1",
+                    layernorm_eps = v.layernorm_eps
+                ),
+                attn = Attention(
+                    config = config,
+                    key = f"{key_prefix}.blocks.{idx}.attn",
                     layer_idx = idx,
-                    attn_norm = LayerNorm(
-                        config = config,
-                        key = f"{key_prefix}.blocks.{idx}.norm1",
-                        layernorm_eps = v.layernorm_eps
-                    ),
-                    attn = Attention(
-                        config = config,
-                        key = f"{key_prefix}.blocks.{idx}.attn",
-                        layer_idx = idx,
-                        hidden_size = v.hidden_size,
+                    hidden_size = v.hidden_size,
+                    head_dim = v.head_dim,
+                    num_q_heads = v.num_heads,
+                    num_kv_heads = v.num_heads,
+                    rope_settings = RopeSettings(
                         head_dim = v.head_dim,
-                        num_q_heads = v.num_heads,
-                        num_kv_heads = v.num_heads,
-                        rope_settings = RopeSettings(
-                            head_dim = v.head_dim,
-                            rope_style = RopeStyle.NEOX,
-                        ),
-                        key_fused_qkv = "qkv",
-                        key_o = "proj",
-                        qmap = "block.attn",
+                        rope_style = RopeStyle.NEOX,
                     ),
-                    mlp_norm = LayerNorm(
-                        config = config,
-                        key = f"{key_prefix}.blocks.{idx}.norm2",
-                        layernorm_eps = v.layernorm_eps
-                    ),
-                    mlp = MLP(
-                        config = config,
-                        key = f"{key_prefix}.blocks.{idx}.mlp",
-                        hidden_size = v.hidden_size,
-                        intermediate_size = v.intermediate_size,
-                        key_up = "linear_fc1",
-                        key_down = "linear_fc2",
-                        activation_fn = "gelu",
-                        qmap = "block.mlp",
-                    ),
-                )
-            ]
+                    key_fused_qkv = "qkv",
+                    key_o = "proj",
+                    qmap = "block.attn",
+                ),
+                mlp_norm = LayerNorm(
+                    config = config,
+                    key = f"{key_prefix}.blocks.{idx}.norm2",
+                    layernorm_eps = v.layernorm_eps
+                ),
+                mlp = MLP(
+                    config = config,
+                    key = f"{key_prefix}.blocks.{idx}.mlp",
+                    hidden_size = v.hidden_size,
+                    intermediate_size = v.intermediate_size,
+                    key_up = "linear_fc1",
+                    key_down = "linear_fc2",
+                    activation_fn = "gelu",
+                    qmap = "block.mlp",
+                ),
+            )
+            for lin in (
+                block.attn.q_proj, block.attn.k_proj, block.attn.v_proj, block.attn.o_proj,
+                *block.mlp.ups, *block.mlp.downs,
+            ):
+                if lin is not None:
+                    lin.vision_w8a16 = True
+            self.modules.append(block)
 
             if idx in v.deepstack_visual_indexes:
                 merger_idx = v.deepstack_visual_indexes.index(idx)
@@ -428,7 +433,7 @@ class Qwen3VLVisionModel(Model):
 
 
     def default_load_params(self, max_chunk_size):
-        return { "grid_thw": torch.tensor([[1, 86, 128]]) }
+        return { "causal": False, "grid_thw": torch.tensor([[1, 86, 128]]) }
 
 
     @override

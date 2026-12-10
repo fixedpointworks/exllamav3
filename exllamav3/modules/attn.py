@@ -1022,6 +1022,7 @@ class Attention(Module):
                 rel_bias = rel_bias,
                 dispatch_cache = self.dispatch_cache,
             )
+        del q, k, v
 
         if self.headwise_gate:
             if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)

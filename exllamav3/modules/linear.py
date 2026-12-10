@@ -5,7 +5,8 @@ import torch
 import numpy as np
 from ..model.config import Config
 from . import Module
-from .quant import LinearFP16, LinearFP16Packed, PackedSegment, packed_fmt, LinearEXL3
+from .quant import LinearFP16, LinearFP16Packed, PackedSegment, packed_fmt, LinearEXL3, LinearW8A16
+from .quant import w8a16 as _w8a16_mod
 from .quant.exl3_lib.hessian_packed import accumulate_, packed_numel
 from .quant.exl3_lib import quantize_exl3, quantize_exl3_batch
 from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
@@ -107,6 +108,8 @@ class Linear(Module):
         # Optional frequency-selected column subset for drafting (see modules/sparse_head.py); the
         # regular forward never consults it
         self.sparse_head = None
+        # Vision transformer block linears opt into weight-only group-128 INT8 (EXL3_VISION_W8A16)
+        self.vision_w8a16 = False
 
         # in_features_unpadded < in_features is handled at runtime: inputs narrower than the
         # (padded) weight are zero-extended in forward(). allow_input_padding marks layers whose
@@ -142,6 +145,54 @@ class Linear(Module):
     def _packed_source(self) -> bool:
         """Conversion with packed_fp16_source: natively quantized tensors stay packed (LinearFP16Packed)"""
         return bool(getattr(self.config.infer_params, "packed_fp16_source", False)) and not self.is_sliced
+
+    def _use_w8a16(self) -> bool:
+        return (
+            self.vision_w8a16 and
+            _w8a16_mod._VISION_W8A16 and
+            not self.is_sliced and
+            not getattr(self.config.infer_params, "packed_fp16_source", False) and
+            self.device is not None and
+            torch.device(self.device).type == "cuda" and
+            self.in_features % 128 == 0 and
+            self.out_features % 16 == 0
+        )
+
+    def _finish_fp16_inner(self, weight: torch.Tensor, bias: torch.Tensor | None):
+        if (
+            self._use_w8a16() and
+            weight.is_cuda and
+            weight.dtype == torch.float16 and
+            weight.dim() == 2 and
+            weight.shape == (self.in_features, self.out_features)
+        ):
+            self.inner = LinearW8A16(
+                self.in_features,
+                self.out_features,
+                weight,
+                bias,
+                self.full_in_features,
+                self.full_out_features,
+                self.first_in_feature,
+                self.first_out_feature,
+                out_dtype = self.out_dtype,
+                key = self.key,
+            )
+            self.quant_type = "w8a16"
+            return
+        self.inner = LinearFP16(
+            self.in_features,
+            self.out_features,
+            weight,
+            bias,
+            self.full_in_features,
+            self.full_out_features,
+            self.first_in_feature,
+            self.first_out_feature,
+            self.out_dtype,
+            key = self.key,
+        )
+        self.quant_type = "fp16"
 
     def _make_packed(self, segments: list, bias: torch.Tensor | None) -> bool:
         self.inner = LinearFP16Packed(
@@ -287,12 +338,14 @@ class Linear(Module):
                     scale = self.config.stc.get_tensor(key + ".weight_scale", dev, transpose = self.transposed_load, optional = True, no_defer = True)
                     scale_inv = self.config.stc.get_tensor(key + ".weight_scale_inv", dev, transpose = self.transposed_load, optional = True, no_defer = True)
                     assert scale is None or scale_inv is None
-                    # Scaled loads are rewritten into a new tensor below: keep the raw load out of
-                    # the loader's slab blocks, where the dead copy would otherwise stay resident
+                    # Scaled and online-quantized loads are rewritten into a new tensor below: keep the raw
+                    # load out of the loader's slab blocks, where the dead copy would otherwise stay resident
+                    use_w8a16 = self._use_w8a16()
                     rescaled = scale is not None or scale_inv is not None or self.weight_scale != 1.0
-                    no_defer = rescaled
-                    weight = self.config.stc.get_tensor(key + ".weight", dev, float2half = True, transpose = self.transposed_load, pad_to = pad2, no_defer = no_defer, arena = not rescaled)
-                    bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = no_defer, arena = not rescaled)
+                    no_defer = rescaled or use_w8a16
+                    use_arena = not rescaled and not use_w8a16
+                    weight = self.config.stc.get_tensor(key + ".weight", dev, float2half = True, transpose = self.transposed_load, pad_to = pad2, no_defer = no_defer, arena = use_arena)
+                    bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = no_defer, arena = use_arena)
                 if scale is not None:
                     weight = self.apply_fp8_scales_(weight, scale)
                 elif scale_inv is not None:
@@ -302,22 +355,10 @@ class Linear(Module):
                     if bias is not None:
                         bias = (bias.float() * self.weight_scale).to(bias.dtype)
 
-            self.inner = LinearFP16(
-                self.in_features,
-                self.out_features,
-                weight,
-                bias,
-                self.full_in_features,
-                self.full_out_features,
-                self.first_in_feature,
-                self.first_out_feature,
-                self.out_dtype,
-                key = self.key
-            )
+            self._finish_fp16_inner(weight, bias)
             if self.is_sliced:
                 self.inner.swap_device = self.device
                 self.inner.unswap_cpu()
-            self.quant_type = "fp16"
             return True
 
         # NVFP4 / MXFP8 batch tensor (Inkling2): experts on the first dim of {fkey}, with a block scale grid
@@ -473,6 +514,7 @@ class Linear(Module):
 
         elif self.fkey and self.config.stc.has_tensor_group(self.fkey, ["weight"]) and self.frange is not None:
 
+            use_w8a16 = self._use_w8a16()
             if self.fdequant is not None:
                 # Architecture-supplied reader for a fused tensor whose checkpoint layout the
                 # generic paths cannot describe (MiMo-V2: TP-shard-interleaved fused QKV with a
@@ -484,7 +526,8 @@ class Linear(Module):
                 weight = self.config.stc.get_tensor(
                     self.fkey + ".weight",
                     self.device,
-                    no_defer = True
+                    no_defer = True,
+                    arena = not use_w8a16,
                 )
                 # Fused checkpoint tensor in FP8/FP4-block form (DeepSeek-V4 wo_a): dequantize the
                 # whole tensor before slicing out this group's rows
@@ -508,26 +551,15 @@ class Linear(Module):
                     self.fkey + ".bias",
                     self.device,
                     optional = True,
-                    no_defer = True
+                    no_defer = True,
+                    arena = not use_w8a16,
                 )
             if bias is not None:
                 bias = bias[self.frange[0] : self.frange[1]].contiguous()
                 bias = self.pad_out(bias)
             if self.ftranspose_after_load:
                 weight = weight.T.contiguous()
-            self.inner = LinearFP16(
-                self.in_features,
-                self.out_features,
-                weight,
-                bias,
-                self.full_in_features,
-                self.full_out_features,
-                self.first_in_feature,
-                self.first_out_feature,
-                out_dtype = self.out_dtype,
-                key = self.key
-            )
-            self.quant_type = "fp16"
+            self._finish_fp16_inner(weight, bias)
             return True
 
         return False
@@ -626,6 +658,8 @@ class Linear(Module):
         if isinstance(inner, LinearFP16) and inner.swap_device is None and not isinstance(inner, LinearFP16Packed):
             inner._pinned_store, inner.weight = pin_alias(inner.weight)
             inner.bc = ext.BC_LinearFP16(inner.weight, inner.bias)
+        elif isinstance(inner, LinearW8A16) and inner.swap_device is None:
+            inner._pinned_store, inner.w_i8 = pin_alias(inner.w_i8)
         elif isinstance(inner, LinearEXL3):
             from ..util.tensor import g_tensor_cache
             inner._pinned_store, inner.trellis = pin_alias(inner.trellis)
