@@ -95,11 +95,13 @@ def test_qsa_sparse_union_matches_rows(device, paged, R, pos0, H, kvh, hd, cr, k
     assert_rel_close(got, ref, 3e-3)
 
 
-@pytest.mark.parametrize("k_bits,v_bits", [(4, 4), (6, 3), (8, 8)])
+@pytest.mark.parametrize("k_bits,v_bits", [
+    (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8),
+    (8, 4), (6, 3), (2, 8),
+])
 @pytest.mark.parametrize("R,pos0,H,kvh,hd,cr,k_sel", [
-    (257, 0,    24, 2, 256, 4, 64),
-    (300, 1025, 24, 2, 256, 4, 128),
-    (260, 0,    16, 2, 128, 8, 32),
+    (257, 1025, 24, 2, 256, 4, 128),  # Qwen3.8/4 geometry, hd=256, unaligned R/pos0
+    (260, 0,    16, 2, 128, 8, 32),   # hd=128, CR=8, G=8, pos0=0
 ])
 @torch.inference_mode()
 def test_qsa_sparse_union_qc_matches_rows(device, R, pos0, H, kvh, hd, cr, k_sel, k_bits, v_bits):
@@ -132,22 +134,23 @@ def test_qsa_sparse_union_qc_matches_rows(device, R, pos0, H, kvh, hd, cr, k_sel
 
     qk, sk, _ = quant_roundtrip(k.view(kv_rows, kvh * hd), k_bits)
     qv, sv, _ = quant_roundtrip(v.view(kv_rows, kvh * hd), v_bits)
-    qk_p = qk.view(pages, PAGE_SIZE, -1).contiguous()
-    qv_p = qv.view(pages, PAGE_SIZE, -1).contiguous()
+    qk_p = qk.view(pages, PAGE_SIZE, -1)
+    qv_p = qv.view(pages, PAGE_SIZE, -1)
+    sk_p = sk.view(pages, PAGE_SIZE, -1)
+    sv_p = sv.view(pages, PAGE_SIZE, -1)
+    qc = (sk_p, sv_p, k_bits, v_bits)
+
+    scale = hd ** -0.5
     bt0 = torch.randperm(pages, device = device, dtype = torch.int32)
     bt = bt0.unsqueeze(0).expand(R, -1).contiguous()
-    scale = hd ** -0.5
-
     ref = qsa_sparse_attend_rows(
         q, qk_p, qv_p, indices, scale,
-        block_table = bt, page_size = PAGE_SIZE,
-        qc = (sk, sv, k_bits, v_bits), n_kv_heads = kvh,
+        block_table = bt, page_size = PAGE_SIZE, qc = qc, n_kv_heads = kvh,
     )
     try:
         got = qsa_sparse_attend_union(
             q, qk_p, qv_p, pool_idx, pos0, k_sel, cr, scale,
-            block_table = bt0, page_size = PAGE_SIZE,
-            qc = (sk, sv, k_bits, v_bits), n_kv_heads = kvh,
+            block_table = bt0, page_size = PAGE_SIZE, qc = qc, n_kv_heads = kvh,
         )
     except NoFittingConfig:
         pytest.skip("quantized union QSA kernel exceeds shared memory on this device")

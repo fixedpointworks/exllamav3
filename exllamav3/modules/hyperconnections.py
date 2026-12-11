@@ -691,19 +691,16 @@ class GatedResidual(Module):
 
     def _tiled_tables(self, ws):
         """Per-call int8 hi/lo tables (+ per-row fp32 scales) for the tiled kernel, derived from
-        the resident fp16 tables: det_quant_weight is a deterministic per-row split, so the
-        bytes match a stored copy. up goes back to its checkpoint orientation first."""
+        the resident fp16 tables: det_quant_weight / det_quant_upx are deterministic per-row splits,
+        so the bytes match a stored copy."""
         H, Dh = self.hc_mult, self.hidden_size
         Mpad = self.proj_h.shape[0]
         proj_i8 = ws((2, Mpad, H * Dh), torch.int8)
         proj_sb = ws((Mpad,), torch.float)
         ext.det_quant_weight(self.proj_h, proj_i8, proj_sb)
-        up = ws((H * Dh, self.rank), torch.half).view(H, Dh // 4, 4, self.rank)
-        up.copy_(self.upx_h.permute(0, 1, 3, 2))
-        up = up.view(H * Dh, self.rank)
         up_i8 = ws((2, H * Dh, self.rank), torch.int8)
         up_sb = ws((H * Dh,), torch.float)
-        ext.det_quant_weight(up, up_i8, up_sb)
+        ext.det_quant_upx(self.upx_h, up_i8, up_sb)
         return proj_i8, proj_sb, up_i8, up_sb
 
     def _use_fast_mix(self, params: dict | None) -> bool:
@@ -751,6 +748,7 @@ class GatedResidual(Module):
             except NoFittingConfig:
                 if can_fold:
                     hc_flush(params)
+                pend = None
 
         if R <= max_r:
             # Decode/MTP-class row counts (the fused path's whole domain) take bucketed
@@ -763,7 +761,7 @@ class GatedResidual(Module):
             y_prev = post_prev = None
             if pend is not None:
                 can_fold = (
-                    not ROCM and _gr_mix_fast_enable
+                    _gr_mix_fast_enable
                     and R <= max_r
                     and self.rank > 0 and self.rank % 2 == 0
                     and xw is None and pend[3] is None
@@ -803,10 +801,19 @@ class GatedResidual(Module):
             ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
                        y_prev, post_prev)
         else:
-            if pend is not None:
-                hc_flush(params)
             sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
             if self.tiled:
+                y_prev = post_prev = None
+                can_fold = (
+                    pend is not None and pend[3] is None
+                    and pend[0].data_ptr() == s3.data_ptr()
+                    and pend[0].device == dev and pend[0].shape == streams.shape
+                )
+                if can_fold:
+                    y_prev, post_prev = pend[1], pend[2]
+                    params.pop("hc_pending", None)
+                elif pend is not None:
+                    hc_flush(params)
                 # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
                 # reuses segments across chunk sizes), never statics
                 def ws(shape, dtype):
@@ -826,9 +833,13 @@ class GatedResidual(Module):
                         s3[r0:r1], self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
                         ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((Rn, H), torch.float),
                         ws((2, Rn, self.rank), torch.int8), ws((Rn, self.rank // 64), torch.float),
-                        post[r0:r1] if post is not None else None, mixed[r0:r1]
+                        post[r0:r1] if post is not None else None, mixed[r0:r1],
+                        y_prev[r0:r1] if y_prev is not None else None,
+                        post_prev[r0:r1] if post_prev is not None else None,
                     )
             else:
+                if pend is not None:
+                    hc_flush(params)
                 self._require_source_weights("the cuBLAS path")
                 post = torch.empty((R, H), dtype = torch.float, device = dev) \
                     if self.use_combine else None
@@ -891,17 +902,17 @@ class GatedResidual(Module):
         x3 = x.view(R, self.hc_mult, self.hidden_size)
         nxt = self.next_site
         nxt_max_r = nxt._fused_max_r(x.device, params) if nxt is not None else self.FUSED_MAX_R
-        # Non-TP prefill (Triton) and non-TP CUDA decode (R <= nxt_max_r): defer the
-        # residual update into the next linked GatedResidual site's mix so hc_apply is fused
-        # (no separate launch or xw copy). Any non-GatedResidual reader, device boundary, or MTP
-        # state tap flushes params["hc_pending"] via hc_flush().
+        # Prefill (Triton fast path or deterministic tiled path, including TP) and non-TP decode
+        # (R <= nxt_max_r): defer the residual update into the next linked GatedResidual site's mix
+        # so hc_apply is fused (no separate launch or xw copy). Any non-GatedResidual reader, device
+        # boundary, or MTP state tap flushes params["hc_pending"] via hc_flush().
         can_defer_prefill = (
             R > nxt_max_r
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
-            and nxt._use_fast_mix(params)
+            and nxt.tiled
         )
         can_defer_decode = (
-            not ROCM and _gr_mix_fast_enable
+            _gr_mix_fast_enable
             and R <= nxt_max_r
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt.rank > 0 and nxt.rank % 2 == 0

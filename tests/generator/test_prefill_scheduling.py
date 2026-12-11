@@ -34,6 +34,7 @@ class StubJob:
 def make_generator(jobs, shared_chunk_size = 2048, prefill_cooldown = 0):
     counts = SimpleNamespace(gen = 0)
     g = Generator.__new__(Generator)
+    g.model = SimpleNamespace(config = None)
     g.cache = SimpleNamespace(initialized = True, owner_serial = None)
     g.draft_cache = None
     g.pending_jobs = []
@@ -43,6 +44,8 @@ def make_generator(jobs, shared_chunk_size = 2048, prefill_cooldown = 0):
     g.draft_model = None
     g.dflash_draft = False
     g.mtp_draft = False
+    g.sparse_head = None
+    g._decode_hot = False
     g.ngram_match_min = 0
     g.hybrid_draft_tokens = 0
     g.visualizer = None
@@ -337,6 +340,7 @@ def test_serial_atomic_mm_prefill_clears_can_revert_on_extended_pages():
         sequence_ids = FakeSeqIds(2 * PAGE_SIZE + 1),
         allocated_pages = pages,
         page_hashes = ["h0", "h1"],
+        salt_hash = None,
         multimodal_mask = mask,
         block_index_tensor = torch.tensor([[0, 1]], dtype = torch.int),
     )

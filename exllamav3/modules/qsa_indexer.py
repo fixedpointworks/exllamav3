@@ -821,9 +821,11 @@ class QSAIndexer(Module):
             qc, page_size = None, layer.k.shape[1]
 
         cr = self.compress_ratio
-        if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
-                                  attn.num_kv_heads, attn.head_dim, cr, page_size)
-               for b in range(bsz)):
+        if ((not is_quant) or layer.compand_a == 0.0) and all(
+            qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
+                               attn.num_kv_heads, attn.head_dim, cr, page_size)
+            for b in range(bsz)
+        ):
             try:
                 kp = -(-self.block_topk // 32) * 32
                 pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
