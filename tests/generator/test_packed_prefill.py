@@ -70,7 +70,6 @@ def make_plan_job(
         time_first_prefill = None,
         mtp_last_hidden = None,
         mtp_last_aux = None,
-        batch_prefill = True,
         plan_prefill_chunk = lambda chunk_size: (start, end, rec_last),
         finish_prefill_chunk = lambda s, e, rl, results: finished.append((s, e, rl)),
         is_prefill_done = lambda: False,

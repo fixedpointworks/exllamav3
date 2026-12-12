@@ -2221,8 +2221,6 @@ class Generator:
         while remaining:
             plans = []
             for job in remaining:
-                if plans and not job.batch_prefill:
-                    continue
                 try:
                     plan = job.plan_prefill_chunk(chunk_size)
                 except Exception as e:
@@ -2231,8 +2229,6 @@ class Generator:
                 if plan is not None:
                     start, end, rec_last = plan
                     plans.append((job, start, end, rec_last, end - start))
-                    if not job.batch_prefill:
-                        break
             if not plans:
                 break
 

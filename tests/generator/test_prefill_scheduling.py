@@ -23,7 +23,6 @@ class StubJob:
         self.name = name
         self.generating = generating
         self.short_output = False
-        self.batch_prefill = True
         self.chunks = []   # chunk_size argument of each prefill() call
 
     def is_prefill_done(self):
@@ -140,33 +139,6 @@ def test_equal_length_prefill_batches_and_interleaves_with_generating_jobs():
 
     run(g, 1)
     assert c.chunks == [None]
-    assert counts.gen == 2
-
-
-@pytest.mark.parametrize("packed, length, other", [(True, 512, 768), (False, 512, 512), (True, 1400, 1400)])
-def test_solo_prefill_as_lead_and_candidate_keeps_other_jobs_batchable(packed, length, other):
-    ready = BatchStubJob("ready", True, 600)
-    lead = BatchStubJob("lead", False, length)
-    first = BatchStubJob("first", False, length)
-    solo = BatchStubJob("solo", False, length)
-    last = BatchStubJob("last", False, other)
-    lead.batch_prefill = solo.batch_prefill = False
-    g, counts = make_generator([ready, lead, first, solo, last])
-    g.max_batch_size = 16
-    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
-    g._packed_prefill_ok = packed
-    g._can_mix_mrope = True
-    batches = []
-    g._run_prefill_batch = g._run_packed_prefill_batch = lambda items, results: batches.append(
-        [job.name for job, _, _, _ in items]
-    )
-
-    run(g, 1)
-    assert lead.generating and lead.chunks == [None]
-    assert batches == []
-    run(g, 1)
-    assert batches == [["first", "last"]]
-    assert solo.chunks == []
     assert counts.gen == 2
 
 

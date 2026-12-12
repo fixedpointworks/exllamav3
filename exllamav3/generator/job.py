@@ -77,7 +77,6 @@ class Job:
         cache_salt: str | None = None,
         rq_state: dict | None = None,
         short_output: bool = False,
-        batch_prefill: bool = True,
         **kwargs
     ):
         """
@@ -162,9 +161,6 @@ class Job:
         :param short_output:
             Hint for bounded prefill priority alongside decoding jobs. Does not limit generation length.
 
-        :param batch_prefill:
-            Allow prefill alongside other prompts. Disable for batch-sensitive outputs without disabling batched decode.
-
         :param kwargs:
         """
 
@@ -184,7 +180,6 @@ class Job:
         self.serial_number = None
         self.identifier = identifier
         self.short_output = short_output
-        self.batch_prefill = batch_prefill
         self.cache_salt = cache_salt
         self.salt_hash = cache_salt_hash(cache_salt)
 
@@ -1347,7 +1342,6 @@ class Job:
             token_healing = False,  # Token healed on first round
             identifier = self.identifier,
             short_output = self.short_output,
-            batch_prefill = self.batch_prefill,
             banned_strings = self.banned_strings,
             embeddings = self.embeddings,
             max_rq_tokens = self.orig_max_rq_tokens,
