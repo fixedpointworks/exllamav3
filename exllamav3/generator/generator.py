@@ -835,7 +835,12 @@ class Generator:
                 deferred = prefilling
             else:
                 self.prefill_cooldown_left = self.prefill_cooldown
-                selected = prefilling[self.prefill_rotation % len(prefilling)]
+                lead_idx = self.prefill_rotation % len(prefilling)
+                short = [i for i, job in enumerate(prefilling) if job.short_output]
+                if 0 < len(short) < len(prefilling):
+                    # Reserve every other prefill opportunity for the oldest outstanding prompt.
+                    lead_idx = short[0] if self.prefill_rotation % 2 == 0 else 0
+                selected = prefilling[lead_idx]
                 self.prefill_rotation += 1
                 deferred = [job for job in prefilling if job is not selected]
         else:
@@ -864,7 +869,6 @@ class Generator:
                     job.time_first_prefill = now
             batch_order = prefilling
             if throttled:
-                lead_idx = (self.prefill_rotation - 1) % len(prefilling)
                 batch_order = prefilling[lead_idx:] + prefilling[:lead_idx]
             budget = chunk_size if chunk_size is not None else self.max_chunk_size
             self._iterate_prefill_batches(

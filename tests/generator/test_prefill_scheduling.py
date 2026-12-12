@@ -22,6 +22,7 @@ class StubJob:
     def __init__(self, name, generating):
         self.name = name
         self.generating = generating
+        self.short_output = False
         self.chunks = []   # chunk_size argument of each prefill() call
 
     def is_prefill_done(self):
@@ -684,3 +685,21 @@ def test_checkpoint_rule_uses_the_generation_interval_near_the_end_of_the_prompt
     assert not Job.is_checkpoint_boundary(make_job(4096, 100000, last_checkpoint = 2048))
     # An explicit interval is a plain grid test
     assert Job.is_checkpoint_boundary(make_job(4096, prompt, last_checkpoint = 3840), override_interval = PAGE_SIZE)
+
+
+def test_short_prefill_leads_alternate_with_oldest_under_continuous_arrivals():
+    ready = BatchStubJob("ready", True, 600)
+    oldest = BatchStubJob("oldest", False, 4096)
+    g, _ = make_generator([ready, oldest], shared_chunk_size = 512, prefill_cooldown = 1)
+    g.max_batch_size = 16
+    g.model = SimpleNamespace(caps = {}, config = SimpleNamespace())
+
+    for i in range(3):
+        short = BatchStubJob(f"short{i}", False, 512)
+        short.short_output = True
+        g.active_jobs.append(short)
+        run(g, 2)
+        assert short.generating
+        assert len(oldest.chunks) == i
+        run(g, 2)
+        assert len(oldest.chunks) == i + 1

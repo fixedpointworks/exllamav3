@@ -76,6 +76,7 @@ class Job:
         stop_on_loop: bool | dict | tuple = False,
         cache_salt: str | None = None,
         rq_state: dict | None = None,
+        short_output: bool = False,
         **kwargs
     ):
         """
@@ -157,6 +158,9 @@ class Job:
         :param rq_state:
             Internal, passed when job requeues itself
 
+        :param short_output:
+            Hint for bounded prefill priority alongside decoding jobs. Does not limit generation length.
+
         :param kwargs:
         """
 
@@ -175,6 +179,7 @@ class Job:
         self.pagetable = None
         self.serial_number = None
         self.identifier = identifier
+        self.short_output = short_output
         self.cache_salt = cache_salt
         self.salt_hash = cache_salt_hash(cache_salt)
 
@@ -1336,6 +1341,7 @@ class Job:
             filters = self.filters,  # Carries over state
             token_healing = False,  # Token healed on first round
             identifier = self.identifier,
+            short_output = self.short_output,
             banned_strings = self.banned_strings,
             embeddings = self.embeddings,
             max_rq_tokens = self.orig_max_rq_tokens,
