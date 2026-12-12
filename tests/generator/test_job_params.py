@@ -35,7 +35,7 @@ def test_single_sequence_only():
 def test_requeue_carries_token_count():
     """new_tokens restarts in every requeued segment, so the count handed to the next segment has to include
     what earlier segments handed to this one"""
-    job = Job(input_ids = torch.tensor([[1, 2, 3]]), max_new_tokens = 1000, max_rq_tokens = 256)
+    job = Job(input_ids = torch.tensor([[1, 2, 3]]), max_new_tokens = 1000, max_rq_tokens = 256, batch_prefill = False)
     job.cached_pages, job.cached_tokens = 0, 0
     total = 0
     with patch.object(Job, "prepare_for_queue"):
@@ -45,6 +45,7 @@ def test_requeue_carries_token_count():
             total += segment
             job = job.prepare_for_requeue()
             assert job.is_requeued
+            assert not job.batch_prefill
             assert job.new_tokens == 0
             assert job.rq_new_tokens == total
             assert job.max_new_tokens == 1000 - total
