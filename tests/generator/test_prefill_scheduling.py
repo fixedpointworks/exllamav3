@@ -464,6 +464,7 @@ def test_plan_prefill_chunk_multimodal_recurrent_prefix_checkpointing():
             sequence_ids = range(seqlen + 1),
             allocated_pages = pages,
             mm_first_page = mm_first_page,
+            max_cached_pages = None,
             kv_prefix_pages = kv_prefix_pages,
         )
         job = Job.__new__(Job)
@@ -493,6 +494,53 @@ def test_plan_prefill_chunk_multimodal_recurrent_prefix_checkpointing():
     assert make_mm_job(1394, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 3).plan_prefill_chunk(None) == (PAGE_SIZE, 3 * PAGE_SIZE, True)
     assert make_mm_job(1394, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 3, caps = {"atomic_mm_prefill": True}).plan_prefill_chunk(None) == (PAGE_SIZE, 1394, False)
     assert make_mm_job(1394, PAGE_SIZE, mm_first_page = 1, kv_prefix_pages = 3, caps = {"mm_exact_chunks": True}).plan_prefill_chunk(None) == (PAGE_SIZE, 1394, False)
+
+
+def test_waiting_job_reuses_only_a_complete_matching_text_checkpoint():
+    end = 2 * PAGE_SIZE
+    seq = SimpleNamespace(
+        kv_position = 0, prefill_complete = False, sequence_ids = range(end + 17),
+        mm_first_page = 2, max_cached_pages = 2, kv_prefix_pages = 0,
+        page_hashes = [b"a", b"b"],
+        allocated_pages = [
+            SimpleNamespace(kv_position = 0, phash = b"a"),
+            SimpleNamespace(kv_position = PAGE_SIZE, phash = b"b"),
+            SimpleNamespace(kv_position = 0),
+        ],
+    )
+    job = Job.__new__(Job)
+    job.sequences = [seq]
+    job.embeddings = [object()]
+    job.alt_rope_freqs = None
+    job.cached_pages = 0
+    initial = job.recurrent_state = Mock(position = 0)
+    job.generator = Mock(max_chunk_size = 4096, model = SimpleNamespace(caps = {}))
+    lookup = job.generator.recurrent_cache.get_stashed
+    lookup.return_value = {"position": end}
+
+    # A later page alone cannot prove that the entire prefix is resident.
+    assert job.plan_prefill_chunk(None) == (0, end, True)
+    lookup.assert_not_called()
+    seq.allocated_pages[0].kv_position = PAGE_SIZE
+    seq.allocated_pages[0].phash = b"other"
+    assert job.plan_prefill_chunk(None) == (0, end, True)
+    lookup.assert_not_called()
+    seq.allocated_pages[0].phash = b"a"
+    lookup.return_value = {"position": PAGE_SIZE}
+    assert job.plan_prefill_chunk(None) == (0, end, True)
+    lookup.return_value = None
+    assert job.plan_prefill_chunk(None) == (0, end, True)
+    initial.free.assert_not_called()
+
+    stash = {"position": end}
+    lookup.return_value = stash
+    job.generator.recurrent_state_from_stashed.return_value = SimpleNamespace(position = end)
+    assert job.plan_prefill_chunk(None) == (end, end + 16, False)
+    lookup.assert_called_with(b"b")
+    initial.free.assert_called_once()
+    job.generator.recurrent_state_from_stashed.assert_called_once_with(stash, end)
+    assert seq.kv_position == job.last_recurrent_checkpoint_pos == end
+    assert job.cached_pages == 2
 
 
 def test_plan_prefill_chunk_text_proven_recurrent_checkpointing(monkeypatch):

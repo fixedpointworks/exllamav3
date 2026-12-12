@@ -1835,6 +1835,29 @@ class Job:
             for st in self.sampler.steps
         )
 
+    def _reuse_text_prefix(self, seq: Sequence):
+        # A peer admitted in the same iteration may have finished the shared text
+        # prefix since page allocation. Never skip KV without its recurrent state.
+        pages = seq.mm_first_page
+        if not pages or pages <= seq.kv_prefix_pages:
+            return
+        if seq.max_cached_pages is not None and pages > seq.max_cached_pages:
+            return
+        for i in range(pages):
+            page = seq.allocated_pages[i]
+            if page.kv_position != PAGE_SIZE or page.phash != seq.page_hashes[i]:
+                return
+        position = pages * PAGE_SIZE
+        stash = self.generator.recurrent_cache.get_stashed(seq.page_hashes[pages - 1])
+        if stash is None or stash["position"] != position:
+            return
+        self.free_recurrent_state()
+        self.recurrent_state = self.generator.recurrent_state_from_stashed(stash, position)
+        self.last_recurrent_checkpoint_pos = position
+        seq.kv_position = position
+        self.cached_pages += pages
+
+
     def plan_prefill_chunk(self, chunk_size: int | None) -> tuple[int, int, bool] | None:
         """
         Skip cached full pages and return (prefill_start, prefill_end, recurrent_last_page) for the
@@ -1845,6 +1868,8 @@ class Job:
         if seq.prefill_complete:
             return None
 
+        if self.recurrent_state is not None and seq.kv_position == 0 and self.embeddings:
+            self._reuse_text_prefix(seq)
         cp_pos = self.recurrent_state.position if self.recurrent_state is not None else -1
         prefill_start = seq.kv_position
         prefill_end = seq.kv_position + self.generator.max_chunk_size
