@@ -14,6 +14,7 @@ stub jobs, so the test exercises only the scheduling/cleanup logic.
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -148,6 +149,7 @@ def test_failing_prefill_is_contained_in_iterate():
     generator.draft_cache = None
     generator.recurrent_cache = None
     generator.draft_model = None
+    generator.model = SimpleNamespace(config = None)
     generator.max_chunk_size = 2048
     generator.shared_chunk_size = 2048
     generator.prefill_cooldown = 0
