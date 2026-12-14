@@ -744,6 +744,8 @@ class GatedDeltaNet(Module):
 
         self.a_log = None
         self.dt_bias = None
+        self.dt_bias_bc = None
+        self.dt_bias_bc_filled = False
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -885,8 +887,17 @@ class GatedDeltaNet(Module):
             self.conv1d_weight_flat is not None and
             self.conv1d_weight_flat.dtype == torch.bfloat16 and
             (self.conv1d_bias is None or self.conv1d_bias.dtype == torch.bfloat16) and
-            self.dt_bias is not None and self.dt_bias.dtype == torch.bfloat16
+            self.dt_bias is not None and self.dt_bias.dtype in (torch.bfloat16, torch.float32)
         )
+
+        # Fused GDN ops read dt_bias as bf16; checkpoints like SenseNova-Loop store it in fp32.
+        # Allocate the bf16 shadow here and fill on first forward (dt_bias may still be deferred).
+        if self.dt_bias is not None and self.dt_bias.dtype != torch.bfloat16:
+            self.dt_bias_bc = torch.empty_like(self.dt_bias, dtype = torch.bfloat16)
+            self.dt_bias_bc_filled = False
+        else:
+            self.dt_bias_bc = None
+            self.dt_bias_bc_filled = True
 
         if is_quantized_split:
             # Merge the small unquantized b/a projections into a single fp16 GEMV. The weights may
@@ -907,7 +918,7 @@ class GatedDeltaNet(Module):
                 self.o_proj.inner.bc,
                 self.ba_weight_t,
                 self.ba_bias,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 self.num_k_heads,
                 nv,
@@ -1034,6 +1045,8 @@ class GatedDeltaNet(Module):
         self.prealloc_qkvz_carrier = None
         self.a_log = None
         self.dt_bias = None
+        self.dt_bias_bc = None
+        self.dt_bias_bc_filled = False
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -1257,7 +1270,10 @@ class GatedDeltaNet(Module):
             # Staging rows (and their record for the rewind) of this pass
             return rsl.staged_step_views(bsz, spec_step) if spec_step is not None else rsl.staged_views(bsz, seqlen)
 
-        # Deferred fill of the merged b/a projection (weights are materialized by now)
+        # Deferred fill of the bf16 dt_bias shadow and merged b/a projection (weights are materialized by now)
+        if self.dt_bias_bc is not None and not self.dt_bias_bc_filled:
+            self.dt_bias_bc.copy_(self.dt_bias)
+            self.dt_bias_bc_filled = True
         if self.bc_split and not self.ba_weight_filled and self.kda:
             self.dt_bias_bc.copy_(self.dt_bias)
             self.kda_b_t.copy_(self.b_proj.inner.get_weight_tensor().T)
@@ -1402,7 +1418,7 @@ class GatedDeltaNet(Module):
 
             ext.gated_delta_net_fused_op(
                 qkvz, ba,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 mixed_qkv, z, beta, g,
                 self.num_k_heads,
@@ -1478,7 +1494,7 @@ class GatedDeltaNet(Module):
 
             ext.gated_delta_net_fused_op_2(
                 b, a,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 beta, g,
                 self.beta_scale

@@ -30,12 +30,12 @@ def create_ll_tokenizer(tokenizer: Tokenizer) -> LLTokenizer:
 
 
 @lru_cache(128)
-def _compile_grammar(g_format: str, g_text: str, ll_tokenizer: LLTokenizer):
+def _get_compiled_matcher(ll_tokenizer: LLTokenizer, g_format: str, g_text: str):
     grammar = grammar_from(g_format, g_text)
-    err = LLMatcher.validate_grammar(grammar, ll_tokenizer)
-    if err:
-        raise ValueError(f"Invalid grammar: {err}")
-    return grammar
+    matcher = LLMatcher(ll_tokenizer, grammar)
+    if matcher.is_error():
+        raise ValueError(f"Invalid grammar: {matcher.get_error()}")
+    return grammar, matcher
 
 
 class LLGuidanceFilter(Filter):
@@ -98,9 +98,8 @@ class LLGuidanceFilter(Filter):
             g_text = json.dumps(g_text)
 
         self._ll_tokenizer = create_ll_tokenizer(tokenizer)
-        self._grammar = _compile_grammar(g_format, g_text, self._ll_tokenizer)
-
-        self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
+        self._grammar, self._base_matcher = _get_compiled_matcher(self._ll_tokenizer, g_format, g_text)
+        self._matcher = self._base_matcher.deep_copy()
         self._consume_prefix = consume_prefix
         self._consumed = 0
         self._bitmask = np.empty(((self._ll_tokenizer.vocab_size + 31) // 32,), dtype = np.int32)
@@ -120,10 +119,9 @@ class LLGuidanceFilter(Filter):
             raise RuntimeError(f"llguidance matcher error: {self._matcher.get_error()}")
 
     def reset(self):
-        # A matcher error state survives reset(), so recover by recreating the matcher (cheap, the
-        # compiled grammar is reused)
+        # A matcher error state survives reset(), so recover by cloning the cached base matcher
         if self._matcher.is_error():
-            self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
+            self._matcher = self._base_matcher.deep_copy()
         else:
             self._matcher.reset()
         self._consumed = 0
@@ -145,7 +143,7 @@ class LLGuidanceFilter(Filter):
             return False
         self._matcher.rollback(num_tokens)
         if self._matcher.is_error():
-            self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
+            self._matcher = self._base_matcher.deep_copy()
             self._consumed = 0
             return False
         self._consumed -= num_tokens
@@ -206,29 +204,27 @@ class LLGuidanceFilter(Filter):
     def forced_nonterminal_prefix(self, limit: int, stop_tokens: set[int] | None = None) -> list[int]:
         """
         Return a deterministic initial forced prefix that stops strictly before grammar completion
-        and contains no stop tokens, leaving the matcher state unchanged.
+        and contains no stop tokens, leaving the live matcher state untouched.
         """
         if limit <= 0:
             return []
-        ff = self._matcher.compute_ff_tokens()[:limit]
+        m = self._base_matcher.deep_copy()
+        if self._consume_prefix and self.prefix_str:
+            m.consume_tokens(self._ll_tokenizer.tokenize_str(self.prefix_str))
+            if m.is_error():
+                return []
+        ff = m.compute_ff_tokens()[:limit]
         if not ff or (stop_tokens and any(t in stop_tokens for t in ff)):
             return []
         consumed = 0
         for tok in ff:
-            if self._matcher.is_stopped():
+            if m.is_stopped():
                 break
-            if self._matcher.consume_token(tok):
+            if m.consume_token(tok):
                 consumed += 1
             else:
                 break
-        stopped_or_err = self._matcher.is_stopped() or self._matcher.is_error()
-        if consumed:
-            self._matcher.rollback(consumed)
-            if self._matcher.is_error():
-                self._matcher = LLMatcher(self._ll_tokenizer, self._grammar)
-                self._consumed = 0
-                return []
-        if stopped_or_err:
+        if m.is_stopped() or m.is_error():
             return ff[:max(0, consumed - 1)]
         return ff[:consumed]
 
@@ -236,22 +232,22 @@ class LLGuidanceFilter(Filter):
         """Consume a deterministic forced suffix only if it completes the grammar without stop tokens."""
         if not self.is_active or not self.eos_after_completed or limit <= 0:
             return []
-        ff = self._matcher.compute_ff_tokens()[:limit]
+        m = self._matcher.deep_copy()
+        ff = m.compute_ff_tokens()[:limit]
         if not ff or (stop_tokens and any(t in stop_tokens for t in ff)):
             return []
         consumed = 0
         for tok in ff:
-            if self._matcher.is_stopped():
+            if m.is_stopped():
                 break
-            if self._matcher.consume_token(tok):
+            if m.consume_token(tok):
                 consumed += 1
             else:
                 break
-        if self._matcher.is_stopped() and not self._matcher.is_error():
+        if m.is_stopped() and not m.is_error():
+            self._matcher = m
             self._consumed += consumed
             return ff[:consumed]
-        if consumed:
-            self._matcher.rollback(consumed)
         return []
 
     def is_completed(self) -> bool:

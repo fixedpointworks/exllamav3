@@ -1138,11 +1138,7 @@ class Attention(Module):
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_attn(self, layer) or False)
         if bca:
-            for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
-                bca._configure(b, q, True, 0)
-            if bca.qsa:
-                for b, q in ((1, 1), (_bc_max_bsz, _bc_max_qlen)):
-                    bca._configure(b, q, True, 1)
+            bca.autosplit_prepare()
 
 
     def autosplit_extra_measure(self, params):
@@ -1398,6 +1394,43 @@ class Attention(Module):
             _sim_kvq_inplace(k, simulate_kv_quant[0], sq_ca)
             _sim_kvq_inplace(v, simulate_kv_quant[1], sq_ca)
 
+        qsa_sysmem_fp16 = (
+            qsa_layer is not None and getattr(qsa_layer, "sysmem", False) and not hasattr(qsa_layer, "qk")
+        )
+
+        def _dense_qsa_sysmem_attend(q_, k_, v_, bt_, cs_, cs_cpu_, slen_, max_kv_, staging_):
+            # Dense FP16 QSA prefill (total_len <= sparse_threshold, <= 9 pages): write to pinned
+            # cache once, then attend from VRAM so multi-block prefill doesn't re-read uncached PCIe
+            qsa_layer.update_kv_direct(cs_, bt_, k_, v_, slen_)
+            max_past = int(cs_cpu_.max().item())
+            if max_past == 0:
+                return attn_dispatch(
+                    q = q_, k = k_, v = v_, cache = None, causal = causal,
+                    sm_scale = self.sm_scale, window_size = self.sliding_window,
+                    window_right = self.window_right, softcap = self.logit_softcapping,
+                    non_causal_spans = non_causal_spans, sinks = sinks, rel_bias = rel_bias,
+                    dispatch_cache = self.dispatch_cache,
+                )
+            from ..cache.fp16 import CacheLayer_fp16
+            max_pages = (max_past + slen_ + PAGE_SIZE - 1) // PAGE_SIZE
+            bt_act = bt_[:, :max_pages]
+            uniq_p, inv = torch.unique(bt_act.reshape(-1), return_inverse = True)
+            stage_layer = object.__new__(CacheLayer_fp16)
+            stage_layer.k = qsa_layer.k.index_select(0, uniq_p.long())
+            stage_layer.v = qsa_layer.v.index_select(0, uniq_p.long())
+            stage_layer.device = q_.device
+            stage_layer.shape = tuple(stage_layer.k.shape)
+            return attn_dispatch(
+                q = q_, k = k_, v = v_, cache = stage_layer,
+                block_table = inv.to(torch.int32).view_as(bt_act),
+                cache_seqlens = cs_, causal = causal,
+                sm_scale = self.sm_scale, window_size = self.sliding_window,
+                window_right = self.window_right, softcap = self.logit_softcapping,
+                non_causal_spans = non_causal_spans, sinks = sinks, rel_bias = rel_bias,
+                dispatch_cache = self.dispatch_cache,
+                max_kv_len = max_kv_, staging_pages = staging_,
+            )
+
         packed = params.get("packed_prefill")
         if packed is not None:
             assert bsz == 1, "Attention packed_prefill requires bsz=1"
@@ -1432,32 +1465,41 @@ class Attention(Module):
                         -(-(self.qsa_indexer.sparse_threshold() + seg_len) // PAGE_SIZE)
                         if self.qsa_indexer is not None else None
                     )
-                    o_s = attn_dispatch(
-                        q = q_s,
-                        k = k_s,
-                        v = v_s,
-                        cache = cache,
-                        cache_idx = self.layer_idx,
-                        cache_instance = params.get("layer_instance"),
-                        block_table = bt_s,
-                        cache_seqlens = cs_s,
-                        causal = causal,
-                        sm_scale = self.sm_scale,
-                        window_size = self.sliding_window,
-                        window_right = self.window_right,
-                        softcap = self.logit_softcapping,
-                        non_causal_spans = non_causal_spans,
-                        sinks = sinks,
-                        rel_bias = rel_bias,
-                        dispatch_cache = self.dispatch_cache,
-                        max_kv_len = seg_past,
-                        staging_pages = seg_staging,
-                    )
+                    if qsa_sysmem_fp16 and seg_len > 1:
+                        o_s = _dense_qsa_sysmem_attend(
+                            q_s, k_s, v_s, bt_s, cs_s, seg_qsa_cs_cpu, seg_len, seg_past, seg_staging,
+                        )
+                    else:
+                        o_s = attn_dispatch(
+                            q = q_s,
+                            k = k_s,
+                            v = v_s,
+                            cache = cache,
+                            cache_idx = self.layer_idx,
+                            cache_instance = params.get("layer_instance"),
+                            block_table = bt_s,
+                            cache_seqlens = cs_s,
+                            causal = causal,
+                            sm_scale = self.sm_scale,
+                            window_size = self.sliding_window,
+                            window_right = self.window_right,
+                            softcap = self.logit_softcapping,
+                            non_causal_spans = non_causal_spans,
+                            sinks = sinks,
+                            rel_bias = rel_bias,
+                            dispatch_cache = self.dispatch_cache,
+                            max_kv_len = seg_past,
+                            staging_pages = seg_staging,
+                        )
                 seg_outs.append(o_s)
             o = seg_outs[0] if len(seg_outs) == 1 else torch.cat(seg_outs, dim = 1)
         elif qsa_sparse:
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu)
+        elif qsa_sysmem_fp16 and seqlen > 1:
+            o = _dense_qsa_sysmem_attend(
+                q, k, v, block_table, cache_seqlens, qsa_seqlens_cpu, seqlen, max_kv_len, staging_pages,
+            )
         else:
             o = attn_dispatch(
                 q = q,

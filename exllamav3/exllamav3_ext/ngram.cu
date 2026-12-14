@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include "ngram.cuh"
+#include <ATen/ops/empty.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <pybind11/pybind11.h>
@@ -9,14 +10,14 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
-#include <cstdlib>
-#include <cstring>
-#include <memory>
 #include <unordered_map>
 #endif
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <memory>
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -199,6 +200,551 @@ int64_t ngram_hash_cpu
     return u + 1;
 }
 
+// =================================================================================================
+// NgramRowCache: bounded host RAM cache for disk-streamed RowTables
+//
+// Two modes, chosen automatically from budget_bytes:
+//   - Direct-indexed (budget_bytes >= num_rows * (row_bytes + 1)): zero collisions, 1 byte/row valid map.
+//   - 4-way set-associative LFU-victim + TinyLFU admission (4-bit Count-Min Sketch with periodic halving):
+//     resists prefill/one-off scans so hot n-gram rows stay resident even at small budgets (256-512 MiB).
+// Value buffer is allocated with std::malloc (no upfront memset) so OS pages commit lazily as rows fill.
+// =================================================================================================
+
+namespace
+{
+
+static inline uint64_t rc_mix64(uint64_t x)
+{
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static inline uint32_t rc_set_hash(int64_t key, uint32_t num_sets)
+{
+    uint64_t u = (uint64_t) key;
+    uint32_t h = (uint32_t) ((u ^ (u >> 32)) * 2654435761ULL);
+    return (uint32_t) (((uint64_t) h * (uint64_t) num_sets) >> 32);
+}
+
+} // namespace
+
+NgramRowCache::NgramRowCache(int64_t num_rows, int64_t row_bytes, int64_t budget_bytes)
+    : num_rows_(num_rows), row_bytes_(row_bytes)
+{
+    if (num_rows <= 0 || row_bytes <= 0 || budget_bytes <= 0)
+        return;
+
+    // Direct-indexed fast path when the entire table + 1-byte valid flag fits inside budget_bytes
+    if (budget_bytes / (row_bytes + 1) >= num_rows)
+    {
+        size_t val_bytes = (size_t) num_rows * (size_t) row_bytes;
+        vals_ = (uint8_t*) std::malloc(val_bytes);
+        if (!vals_)
+            return;
+        valid_.assign((size_t) num_rows, 0);
+        direct_ = true;
+        cap_ = num_rows;
+        return;
+    }
+
+    // 4-way set-associative LFU-victim + TinyLFU (4-bit CMS)
+    use_i32_ = (num_rows <= (int64_t) INT32_MAX);
+    const int64_t key_bytes = use_i32_ ? 4 : 8;
+    const int64_t set_bytes = 4 * (row_bytes + key_bytes);
+
+    // Size 4-row 4-bit CMS (2 * width bytes) to ~6.25% of budget, power-of-2 width in [256, 8M] (512 B .. 16 MiB)
+    const int64_t target_cms = budget_bytes / 16;
+    uint32_t cms_width = 1u << 8;
+    while ((int64_t) (cms_width << 1) * 2 <= target_cms && cms_width < (1u << 23))
+        cms_width <<= 1;
+    const int64_t cms_bytes = (int64_t) cms_width * 2;
+    if (cms_bytes >= budget_bytes)
+        return;
+
+    const int64_t data_budget = budget_bytes - cms_bytes;
+    int64_t nsets = data_budget / set_bytes;
+    if (nsets > (int64_t) UINT32_MAX)
+        nsets = (int64_t) UINT32_MAX;
+    int64_t cap = nsets * 4;
+    if (cap < 64 && cap < num_rows)
+        return;
+    if (nsets <= 0)
+        return;
+
+    size_t val_bytes = (size_t) cap * (size_t) row_bytes;
+    vals_ = (uint8_t*) std::malloc(val_bytes);
+    if (!vals_)
+        return;
+
+    cms_mask_ = cms_width - 1;
+    cms_row_bytes_ = (size_t) cms_width / 2;
+    cms_.assign((size_t) cms_bytes, 0);
+    cms_ops_ = 0;
+    cms_decay_period_ = (uint64_t) cap * 10ULL;
+
+    if (use_i32_)
+        keys32_.assign((size_t) cap, -1);
+    else
+        keys64_.assign((size_t) cap, -1);
+
+    num_sets_ = (uint32_t) nsets;
+    cap_ = cap;
+    direct_ = false;
+}
+
+NgramRowCache::~NgramRowCache()
+{
+    clear();
+}
+
+void NgramRowCache::clear()
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    if (vals_)
+    {
+        std::free(vals_);
+        vals_ = nullptr;
+    }
+    valid_.clear();
+    valid_.shrink_to_fit();
+    keys32_.clear();
+    keys32_.shrink_to_fit();
+    keys64_.clear();
+    keys64_.shrink_to_fit();
+    cms_.clear();
+    cms_.shrink_to_fit();
+    cap_ = 0;
+    num_sets_ = 0;
+    direct_ = false;
+    cms_mask_ = 0;
+    cms_row_bytes_ = 0;
+    cms_ops_ = 0;
+    cms_decay_period_ = 0;
+}
+
+int64_t NgramRowCache::total_bytes() const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!vals_ || cap_ <= 0) return 0;
+    int64_t total = cap_ * row_bytes_;
+    total += (int64_t) valid_.size();
+    total += (int64_t) keys32_.size() * 4;
+    total += (int64_t) keys64_.size() * 8;
+    total += (int64_t) cms_.size();
+    return total;
+}
+
+int64_t NgramRowCache::hits() const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    return hits_;
+}
+
+int64_t NgramRowCache::misses() const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    return misses_;
+}
+
+inline uint8_t NgramRowCache::cms_get(size_t row, uint32_t idx) const
+{
+    uint8_t byte = cms_[row * cms_row_bytes_ + (idx >> 1)];
+    return (idx & 1u) ? (byte >> 4) : (byte & 0x0Fu);
+}
+
+inline void NgramRowCache::cms_inc(size_t row, uint32_t idx)
+{
+    uint8_t& byte = cms_[row * cms_row_bytes_ + (idx >> 1)];
+    if (idx & 1u)
+    {
+        uint8_t v = byte >> 4;
+        if (v < 15) byte = (uint8_t) ((byte & 0x0Fu) | ((v + 1u) << 4));
+    }
+    else
+    {
+        uint8_t v = byte & 0x0Fu;
+        if (v < 15) byte = (uint8_t) ((byte & 0xF0u) | (v + 1u));
+    }
+}
+
+inline uint8_t NgramRowCache::cms_estimate(int64_t key) const
+{
+    uint64_t h1 = rc_mix64((uint64_t) key);
+    uint64_t h2 = rc_mix64((uint64_t) key ^ 0x9e3779b97f4a7c15ULL);
+    uint8_t c0 = cms_get(0, (uint32_t) h1 & cms_mask_);
+    uint8_t c1 = cms_get(1, (uint32_t) (h1 >> 32) & cms_mask_);
+    uint8_t c2 = cms_get(2, (uint32_t) h2 & cms_mask_);
+    uint8_t c3 = cms_get(3, (uint32_t) (h2 >> 32) & cms_mask_);
+    return std::min(std::min(c0, c1), std::min(c2, c3));
+}
+
+inline void NgramRowCache::cms_add(int64_t key)
+{
+    uint64_t h1 = rc_mix64((uint64_t) key);
+    uint64_t h2 = rc_mix64((uint64_t) key ^ 0x9e3779b97f4a7c15ULL);
+    cms_inc(0, (uint32_t) h1 & cms_mask_);
+    cms_inc(1, (uint32_t) (h1 >> 32) & cms_mask_);
+    cms_inc(2, (uint32_t) h2 & cms_mask_);
+    cms_inc(3, (uint32_t) (h2 >> 32) & cms_mask_);
+
+    if (++cms_ops_ >= cms_decay_period_)
+    {
+        cms_ops_ = 0;
+        uint64_t* p = (uint64_t*) cms_.data();
+        size_t n64 = cms_.size() / 8;
+        for (size_t i = 0; i < n64; ++i)
+            p[i] = (p[i] >> 1) & 0x7777777777777777ULL;
+    }
+}
+
+inline int64_t NgramRowCache::get_key(size_t slot) const
+{
+    return use_i32_ ? (int64_t) keys32_[slot] : keys64_[slot];
+}
+
+inline void NgramRowCache::set_key(size_t slot, int64_t key)
+{
+    if (use_i32_)
+        keys32_[slot] = (int32_t) key;
+    else
+        keys64_[slot] = key;
+}
+
+std::tuple<at::Tensor, at::Tensor> NgramRowCache::lookup(const at::Tensor& uids, at::Tensor out)
+{
+    TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.dim() == 1,
+                "NgramRowCache::lookup: uids must be 1D int64 CPU");
+    at::Tensor uids_c = uids.is_contiguous() ? uids : uids.contiguous();
+    const int64_t n = uids_c.numel();
+    TORCH_CHECK(out.device().is_cpu() && out.is_contiguous() && out.dim() >= 1 && out.size(0) == n,
+                "NgramRowCache::lookup: out must be contiguous CPU with size(0) == uids.numel()");
+
+    auto long_opts = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
+    if (n == 0)
+        return std::make_tuple(at::empty({0}, long_opts), at::empty({0}, long_opts));
+
+    const int64_t out_rb = (int64_t) out.element_size() * (out.numel() / n);
+    TORCH_CHECK(out_rb == row_bytes_,
+                "NgramRowCache::lookup: out row bytes (", out_rb, ") != cache row bytes (", row_bytes_, ")");
+
+    const int64_t* up = uids_c.data_ptr<int64_t>();
+    for (int64_t i = 0; i < n; ++i)
+    {
+        int64_t id = up[i];
+        TORCH_CHECK_INDEX(id >= 0 && id < num_rows_,
+                          "Row index out of range: ", id, " not in [0, ", num_rows_, ")");
+    }
+
+    uint8_t* out_p = (uint8_t*) out.data_ptr();
+    const size_t rb = (size_t) row_bytes_;
+
+    py::gil_scoped_release release;
+
+    // Fast stack buffers for decode-sized batches (avoids heap allocations on 100%-hit decode)
+    constexpr int64_t STACK_N = 64;
+    int64_t stack_idx[STACK_N];
+    int64_t stack_uid[STACK_N];
+    std::vector<int64_t> heap_idx;
+    std::vector<int64_t> heap_uid;
+    int64_t n_miss = 0;
+    int64_t n_hit = 0;
+
+    auto push_miss = [&](int64_t i, int64_t id)
+    {
+        if (n <= STACK_N)
+        {
+            stack_idx[n_miss] = i;
+            stack_uid[n_miss] = id;
+        }
+        else
+        {
+            heap_idx.push_back(i);
+            heap_uid.push_back(id);
+        }
+        ++n_miss;
+    };
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!vals_ || cap_ <= 0)
+        {
+            if (n > STACK_N)
+            {
+                heap_idx.reserve((size_t) n);
+                heap_uid.reserve((size_t) n);
+            }
+            for (int64_t i = 0; i < n; ++i)
+                push_miss(i, up[i]);
+        }
+        else if (direct_)
+        {
+            const uint8_t* vp = valid_.data();
+            for (int64_t i = 0; i < n; ++i)
+            {
+                int64_t id = up[i];
+                if (vp[(size_t) id])
+                {
+                    std::memcpy(out_p + (size_t) i * rb, vals_ + (size_t) id * rb, rb);
+                    ++n_hit;
+                }
+                else
+                {
+                    push_miss(i, id);
+                }
+            }
+            hits_ += n_hit;
+            misses_ += n_miss;
+        }
+        else
+        {
+            const uint32_t nsets = num_sets_;
+            if (use_i32_)
+            {
+                const int32_t* k32 = keys32_.data();
+                for (int64_t i = 0; i < n; ++i)
+                {
+                    int64_t id = up[i];
+                    cms_add(id);
+                    size_t base = (size_t) rc_set_hash(id, nsets) * 4;
+                    int32_t target = (int32_t) id;
+                    const int32_t* kp = k32 + base;
+                    if (kp[0] == target)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + base * rb, rb);
+                        ++n_hit;
+                    }
+                    else if (kp[1] == target)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + (base + 1) * rb, rb);
+                        ++n_hit;
+                    }
+                    else if (kp[2] == target)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + (base + 2) * rb, rb);
+                        ++n_hit;
+                    }
+                    else if (kp[3] == target)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + (base + 3) * rb, rb);
+                        ++n_hit;
+                    }
+                    else
+                    {
+                        push_miss(i, id);
+                    }
+                }
+            }
+            else
+            {
+                const int64_t* k64 = keys64_.data();
+                for (int64_t i = 0; i < n; ++i)
+                {
+                    int64_t id = up[i];
+                    cms_add(id);
+                    size_t base = (size_t) rc_set_hash(id, nsets) * 4;
+                    const int64_t* kp = k64 + base;
+                    if (kp[0] == id)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + base * rb, rb);
+                        ++n_hit;
+                    }
+                    else if (kp[1] == id)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + (base + 1) * rb, rb);
+                        ++n_hit;
+                    }
+                    else if (kp[2] == id)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + (base + 2) * rb, rb);
+                        ++n_hit;
+                    }
+                    else if (kp[3] == id)
+                    {
+                        std::memcpy(out_p + (size_t) i * rb, vals_ + (base + 3) * rb, rb);
+                        ++n_hit;
+                    }
+                    else
+                    {
+                        push_miss(i, id);
+                    }
+                }
+            }
+            hits_ += n_hit;
+            misses_ += n_miss;
+        }
+    }
+
+    at::Tensor miss_idx_t = at::empty({n_miss}, long_opts);
+    at::Tensor miss_uid_t = at::empty({n_miss}, long_opts);
+    if (n_miss > 0)
+    {
+        const int64_t* src_idx = (n <= STACK_N) ? stack_idx : heap_idx.data();
+        const int64_t* src_uid = (n <= STACK_N) ? stack_uid : heap_uid.data();
+        std::memcpy(miss_idx_t.data_ptr<int64_t>(), src_idx, (size_t) n_miss * sizeof(int64_t));
+        std::memcpy(miss_uid_t.data_ptr<int64_t>(), src_uid, (size_t) n_miss * sizeof(int64_t));
+    }
+    return std::make_tuple(miss_idx_t, miss_uid_t);
+}
+
+void NgramRowCache::commit(
+    const at::Tensor& miss_idx,
+    const at::Tensor& miss_uids,
+    const at::Tensor& miss_out,
+    const c10::optional<at::Tensor>& out
+)
+{
+    TORCH_CHECK(miss_idx.device().is_cpu() && miss_idx.dtype() == at::kLong && miss_idx.dim() == 1 && miss_idx.is_contiguous(),
+                "NgramRowCache::commit: miss_idx must be contiguous 1D int64 CPU");
+    TORCH_CHECK(miss_uids.device().is_cpu() && miss_uids.dtype() == at::kLong && miss_uids.dim() == 1 && miss_uids.is_contiguous(),
+                "NgramRowCache::commit: miss_uids must be contiguous 1D int64 CPU");
+    const int64_t m = miss_uids.numel();
+    TORCH_CHECK(miss_idx.numel() == m, "NgramRowCache::commit: miss_idx and miss_uids length mismatch");
+    if (m == 0) return;
+
+    TORCH_CHECK(miss_out.device().is_cpu() && miss_out.is_contiguous() && miss_out.dim() >= 1 && miss_out.size(0) == m,
+                "NgramRowCache::commit: miss_out must be contiguous CPU with size(0) == miss_uids.numel()");
+    const int64_t m_rb = (int64_t) miss_out.element_size() * (miss_out.numel() / m);
+    TORCH_CHECK(m_rb == row_bytes_,
+                "NgramRowCache::commit: miss_out row bytes (", m_rb, ") != cache row bytes (", row_bytes_, ")");
+
+    uint8_t* out_p = nullptr;
+    int64_t out_n = 0;
+    if (out.has_value())
+    {
+        const at::Tensor& ot = out.value();
+        TORCH_CHECK(ot.device().is_cpu() && ot.is_contiguous() && ot.dim() >= 1,
+                    "NgramRowCache::commit: out must be contiguous CPU");
+        out_n = ot.size(0);
+        if (out_n > 0)
+        {
+            const int64_t o_rb = (int64_t) ot.element_size() * (ot.numel() / out_n);
+            TORCH_CHECK(o_rb == row_bytes_,
+                        "NgramRowCache::commit: out row bytes (", o_rb, ") != cache row bytes (", row_bytes_, ")");
+        }
+        out_p = (uint8_t*) ot.data_ptr();
+    }
+
+    const int64_t* idx_p = miss_idx.data_ptr<int64_t>();
+    const int64_t* up = miss_uids.data_ptr<int64_t>();
+    const uint8_t* mp = (const uint8_t*) miss_out.data_ptr();
+    const size_t rb = (size_t) row_bytes_;
+
+    py::gil_scoped_release release;
+
+    // Copy fetched rows into caller's output buffer outside the cache lock
+    if (out_p)
+    {
+        for (int64_t j = 0; j < m; ++j)
+        {
+            int64_t dst = idx_p[j];
+            if (dst >= 0 && dst < out_n)
+                std::memcpy(out_p + (size_t) dst * rb, mp + (size_t) j * rb, rb);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!vals_ || cap_ <= 0)
+        return;
+
+    if (direct_)
+    {
+        for (int64_t j = 0; j < m; ++j)
+        {
+            int64_t id = up[j];
+            if (id < 0 || id >= num_rows_) continue;
+            std::memcpy(vals_ + (size_t) id * rb, mp + (size_t) j * rb, rb);
+            valid_[(size_t) id] = 1;
+        }
+        return;
+    }
+
+    const uint32_t nsets = num_sets_;
+    for (int64_t j = 0; j < m; ++j)
+    {
+        int64_t id = up[j];
+        if (id < 0 || id >= num_rows_) continue;
+        size_t base = (size_t) rc_set_hash(id, nsets) * 4;
+
+        bool present = false;
+        size_t best_w = 0;
+        uint8_t best_f = 255;
+        for (size_t w = 0; w < 4; ++w)
+        {
+            int64_t k = get_key(base + w);
+            if (k == id)
+            {
+                present = true;
+                break;
+            }
+            if (k == -1)
+            {
+                best_w = w;
+                best_f = 0;
+            }
+            else if (best_f > 0)
+            {
+                uint8_t f = cms_estimate(k);
+                if (f < best_f)
+                {
+                    best_f = f;
+                    best_w = w;
+                }
+            }
+        }
+        if (present) continue;
+
+        if (best_f == 0 || cms_estimate(id) >= best_f)
+        {
+            std::memcpy(vals_ + (base + best_w) * rb, mp + (size_t) j * rb, rb);
+            set_key(base + best_w, id);
+        }
+    }
+}
+
+std::vector<int64_t> NgramRowCache::filter_uncached(const std::vector<int64_t>& uids)
+{
+    std::vector<int64_t> out;
+    out.reserve(uids.size());
+    py::gil_scoped_release release;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!vals_ || cap_ <= 0)
+    {
+        for (int64_t id : uids)
+            if (id >= 0 && id < num_rows_)
+                out.push_back(id);
+        return out;
+    }
+    if (direct_)
+    {
+        for (int64_t id : uids)
+            if (id >= 0 && id < num_rows_ && !valid_[(size_t) id])
+                out.push_back(id);
+        return out;
+    }
+    const uint32_t nsets = num_sets_;
+    for (int64_t id : uids)
+    {
+        if (id < 0 || id >= num_rows_) continue;
+        size_t base = (size_t) rc_set_hash(id, nsets) * 4;
+        bool hit = false;
+        for (size_t w = 0; w < 4; ++w)
+        {
+            if (get_key(base + w) == id)
+            {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit)
+            out.push_back(id);
+    }
+    return out;
+}
+
 // Persistent gather pool. Decode-time gathers are a handful of scattered rows whose COLD
 // latency dominates: they must all be in flight concurrently (a sequential loop pays one full
 // disk latency per row -- measured 16 x ~78us = 1.25ms/token cold). Spawning threads per call
@@ -332,206 +878,18 @@ static bool probe_runs_warm(
 #endif
 }
 
-struct MultiRun
-{
-    int fd;
-    int64_t off;
-    int64_t out_row;
-    int64_t count;
-    int64_t uid0;
-    const uint8_t* mmap_base = nullptr;
-};
-
-// Bounded 4-way set-associative in-RAM cache for hot disk-streamed n-gram rows.
-// Keyed by (cache_id, uid) where cache_id is monotonic per RowTable instance (invalidated on close),
-// so it stays byte-exact with zero fstat overhead and never aliases across reloads.
-// EXL3_NGRAM_CACHE_MB sets data capacity in MiB (default 128, 0 disables).
-struct HotRowCache
-{
-    static constexpr size_t WAYS = 4;
-    static constexpr size_t MAX_ROW_BYTES = 1024;
-    static constexpr int64_t INSERT_MAX_U = 4096;
-
-    struct Tag
-    {
-        uint64_t cid = 0;
-        int64_t uid = 0;
-    };
-
-    std::mutex mx;
-    size_t cap_bytes = 0;
-    size_t row_bytes = 0;
-    size_t n_sets = 0;
-    std::vector<Tag> tags;
-    std::vector<uint8_t> rr;
-    std::vector<uint8_t> data;
-    bool initialized = false;
-
-    static inline uint64_t hash_key(uint64_t cid, int64_t uid)
-    {
-        uint64_t x = (uint64_t) uid ^ (cid * 0x9e3779b97f4a7c15ULL);
-        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-        return x ^ (x >> 31);
-    }
-
-    void ensure_init_locked(size_t rb)
-    {
-        if (initialized) return;
-        const char* env = std::getenv("EXL3_NGRAM_CACHE_MB");
-        long mb = env ? std::atol(env) : 128;
-        if (mb <= 0 || rb == 0 || rb > MAX_ROW_BYTES)
-        {
-            initialized = true;
-            return;
-        }
-        if (mb > 4096) mb = 4096;
-        const size_t budget = (size_t) mb * 1024ULL * 1024ULL;
-        const size_t set_bytes = WAYS * (rb + sizeof(Tag)) + sizeof(uint8_t);
-        if (set_bytes > budget)
-        {
-            initialized = true;
-            return;
-        }
-        size_t sets = 1;
-        while ((sets << 1) * set_bytes <= budget) sets <<= 1;
-
-        // Strong exception safety: allocate all buffers before publishing initialized/n_sets.
-        std::vector<Tag> new_tags(sets * WAYS, Tag{});
-        std::vector<uint8_t> new_rr(sets, 0);
-        std::vector<uint8_t> new_data(sets * WAYS * rb);
-
-        tags.swap(new_tags);
-        rr.swap(new_rr);
-        data.swap(new_data);
-        cap_bytes = budget;
-        row_bytes = rb;
-        n_sets = sets;
-        initialized = true;
-    }
-
-    // Looks up U rows; copies hits directly into out and appends missed indices to misses.
-    void lookup_batch(
-        uint64_t cid,
-        size_t rb,
-        const int64_t* up,
-        int64_t U,
-        uint8_t* op,
-        std::vector<int64_t>& misses
-    )
-    {
-        misses.clear();
-        if (!cid || rb == 0 || rb > MAX_ROW_BYTES)
-        {
-            misses.reserve((size_t) U);
-            for (int64_t i = 0; i < U; ++i) misses.push_back(i);
-            return;
-        }
-        std::lock_guard<std::mutex> lk(mx);
-        ensure_init_locked(rb);
-        if (n_sets == 0 || row_bytes != rb)
-        {
-            misses.reserve((size_t) U);
-            for (int64_t i = 0; i < U; ++i) misses.push_back(i);
-            return;
-        }
-        const size_t mask = n_sets - 1;
-        for (int64_t i = 0; i < U; ++i)
-        {
-            const int64_t u = up[i];
-            const size_t set = (size_t) hash_key(cid, u) & mask;
-            const size_t base = set * WAYS;
-            bool hit = false;
-            for (size_t w = 0; w < WAYS; ++w)
-            {
-                const Tag& t = tags[base + w];
-                if (t.cid == cid && t.uid == u)
-                {
-                    std::memcpy(op + (size_t) i * rb, data.data() + (base + w) * rb, rb);
-                    hit = true;
-                    break;
-                }
-            }
-            if (!hit) misses.push_back(i);
-        }
-    }
-
-    void insert_runs(uint64_t cid, size_t rb, const uint8_t* op, const std::vector<MultiRun>& runs)
-    {
-        if (!cid || runs.empty() || rb == 0 || rb > MAX_ROW_BYTES) return;
-        std::lock_guard<std::mutex> lk(mx);
-        ensure_init_locked(rb);
-        if (n_sets == 0 || row_bytes != rb) return;
-        const size_t mask = n_sets - 1;
-        for (const MultiRun& mr : runs)
-        {
-            for (int64_t k = 0; k < mr.count; ++k)
-            {
-                const int64_t u = mr.uid0 + k;
-                const uint8_t* src = op + (size_t) (mr.out_row + k) * rb;
-                const size_t set = (size_t) hash_key(cid, u) & mask;
-                const size_t base = set * WAYS;
-                size_t slot = WAYS;
-                for (size_t w = 0; w < WAYS; ++w)
-                {
-                    if (tags[base + w].cid == cid && tags[base + w].uid == u)
-                    {
-                        slot = w;
-                        break;
-                    }
-                    if (tags[base + w].cid == 0 && slot == WAYS)
-                        slot = w;
-                }
-                if (slot == WAYS)
-                {
-                    slot = rr[set] & (WAYS - 1);
-                    rr[set] = (uint8_t) ((slot + 1) & (WAYS - 1));
-                }
-                tags[base + slot] = Tag{ cid, u };
-                std::memcpy(data.data() + (base + slot) * rb, src, rb);
-            }
-        }
-    }
-
-    void invalidate(uint64_t cid)
-    {
-        std::lock_guard<std::mutex> lk(mx);
-        if (n_sets == 0) return;
-        if (cid == 0)
-        {
-            std::fill(tags.begin(), tags.end(), Tag{});
-            return;
-        }
-        for (Tag& t : tags)
-        {
-            if (t.cid == cid) t.cid = 0;
-        }
-    }
-};
-
-HotRowCache* hot_row_cache()
-{
-    static HotRowCache* cache = new HotRowCache();   // leaked: outlives detached GatherPool threads
-    return cache;
-}
-
 struct GatherJob
 {
-    int fd = -1;
-    int64_t base_offset = 0;
-    int64_t row_bytes = 0;
-    int64_t uid_base = 0;
-    const int64_t* up = nullptr;
-    uint8_t* op = nullptr;
-    at::Tensor out_owner;                             // keeps out storage alive until ngram_gather_wait_cpu
+    int fd;
+    int64_t base_offset;
+    int64_t row_bytes;
+    int64_t uid_base;
+    const int64_t* up;
+    uint8_t* op;
     std::shared_ptr<MmapRegion> mmap_reg;
     const uint8_t* mmap_base = nullptr;
     std::vector<int64_t> uids_owned;
-    bool is_multi = false;
-    std::vector<MultiRun> multi_runs;
-    std::vector<std::shared_ptr<MmapRegion>> multi_mmaps;
-    uint64_t insert_cache_id = 0;
-    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1) or multi_runs spans
+    std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
     size_t next = 0;                                  // guarded by GatherPool::mx
     size_t pending = 0;                               // guarded by done_mx
     std::atomic<bool> failed { false };
@@ -548,30 +906,6 @@ struct GatherPool
 
     static void read_span(GatherJob* c, int64_t i0, int64_t i1)
     {
-        if (c->is_multi)
-        {
-            for (int64_t r = i0; r < i1; ++r)
-            {
-                const MultiRun& mr = c->multi_runs[(size_t) r];
-                int64_t nbytes = mr.count * c->row_bytes;
-                uint8_t* dst = c->op + mr.out_row * c->row_bytes;
-                if (mr.mmap_base)
-                {
-                    std::memcpy(dst, mr.mmap_base + mr.off, (size_t) nbytes);
-                }
-                else
-                {
-                    int64_t pos = 0;
-                    while (pos < nbytes)
-                    {
-                        ssize_t got = pread(mr.fd, dst + pos, (size_t) (nbytes - pos), (off_t) (mr.off + pos));
-                        if (got <= 0) { c->failed.store(true); return; }
-                        pos += got;
-                    }
-                }
-            }
-            return;
-        }
         if (c->mmap_base)
         {
             int64_t i = i0;
@@ -722,21 +1056,19 @@ static size_t prepare_large_gather(
     size_t max_workers = (size_t) GATHER_POOL_THREADS;
     if (runs.size() > GATHER_INLINE_MAX_RUNS)
     {
-        // Only map user-space memcpy when the OS page cache is already warm; cold gathers stay on
-        // parallel pread to avoid multi-threaded kernel mmap_lock contention on major page faults.
+        auto reg = mmap_cache()->get(job->fd);
+        if (reg)
+        {
+            int64_t min_off = job->base_offset + (job->up[0] - job->uid_base) * job->row_bytes;
+            int64_t max_end = job->base_offset + (job->up[U - 1] - job->uid_base + 1) * job->row_bytes;
+            if (min_off >= 0 && max_end <= (int64_t) reg->size)
+            {
+                job->mmap_reg = std::move(reg);
+                job->mmap_base = job->mmap_reg->base;
+            }
+        }
         if (probe_runs_warm(job->fd, job->base_offset, job->row_bytes, job->uid_base, job->up, runs))
         {
-            auto reg = mmap_cache()->get(job->fd);
-            if (reg)
-            {
-                int64_t min_off = job->base_offset + (job->up[0] - job->uid_base) * job->row_bytes;
-                int64_t max_end = job->base_offset + (job->up[U - 1] - job->uid_base + 1) * job->row_bytes;
-                if (min_off >= 0 && max_end <= (int64_t) reg->size)
-                {
-                    job->mmap_reg = std::move(reg);
-                    job->mmap_base = job->mmap_reg->base;
-                }
-            }
             int cpus = available_cpus();
             max_workers = (size_t) std::max(1, std::min(cpus, 8));
             max_tasks = std::max<size_t>(2, max_workers * 2);
@@ -762,7 +1094,7 @@ void ngram_gather_cpu
                 "ngram_gather_cpu: uids must be contiguous int64 CPU");
     TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_cpu: bad out");
     int64_t U = uids.numel();
-    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+    TORCH_CHECK(out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
                 "ngram_gather_cpu: out shape");
     if (!U || !row_bytes) return;
     const int64_t* up = (const int64_t*) uids.data_ptr();
@@ -839,7 +1171,7 @@ int64_t ngram_gather_start_cpu
                 "ngram_gather_start_cpu: uids must be contiguous int64 CPU");
     TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_start_cpu: bad out");
     int64_t U = uids.numel();
-    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
+    TORCH_CHECK(out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
                 "ngram_gather_start_cpu: out shape");
     if (!U || !row_bytes) return 0;
     const int64_t* up = (const int64_t*) uids.data_ptr();
@@ -884,7 +1216,7 @@ int64_t ngram_gather_start_cpu
     }
     #endif
 
-    auto job = std::make_unique<GatherJob>();
+    auto* job = new GatherJob();
     job->fd = (int) fd;
     job->base_offset = base_offset;
     job->row_bytes = row_bytes;
@@ -892,10 +1224,9 @@ int64_t ngram_gather_start_cpu
     job->uids_owned.assign(up, up + U);
     job->up = job->uids_owned.data();
     job->op = op;
-    job->out_owner = out;
-    size_t max_workers = prepare_large_gather(job.get(), runs, U);
-    gather_pool()->submit(job.get(), max_workers);
-    return (int64_t) (uintptr_t) job.release();
+    size_t max_workers = prepare_large_gather(job, runs, U);
+    gather_pool()->submit(job, max_workers);
+    return (int64_t) (uintptr_t) job;
 }
 
 void ngram_gather_wait_cpu(int64_t handle)
@@ -903,227 +1234,13 @@ void ngram_gather_wait_cpu(int64_t handle)
     if (!handle) return;
     auto* job = (GatherJob*) (uintptr_t) handle;
     bool failed = false;
-    at::Tensor out_owner;
     {
         py::gil_scoped_release release;
         gather_pool()->drain_and_wait(job);
         failed = job->failed.load();
-        if (!failed && job->is_multi && job->insert_cache_id != 0)
-            hot_row_cache()->insert_runs(job->insert_cache_id, (size_t) job->row_bytes, job->op, job->multi_runs);
-        out_owner = std::move(job->out_owner);
         delete job;
     }
-    out_owner.reset();
     TORCH_CHECK(!failed, "ngram_gather_wait_cpu: short read");
-}
-
-static bool probe_multi_fd_warm(int fd, const std::vector<MultiRun>& runs, const std::vector<size_t>& idxs)
-{
-#ifdef RWF_NOWAIT
-    constexpr size_t PROBE_N = 8;
-    size_t n = idxs.size();
-    if (!n) return true;
-    uint8_t probe_byte = 0;
-    struct iovec iov { &probe_byte, 1 };
-    size_t step = std::max<size_t>(1, n / PROBE_N);
-    for (size_t k = 0, tested = 0; k < n && tested < PROBE_N; k += step, ++tested)
-    {
-        ssize_t got = preadv2(fd, &iov, 1, (off_t) runs[idxs[k]].off, RWF_NOWAIT);
-        if (got != 1) return false;
-    }
-    return true;
-#else
-    (void) fd; (void) runs; (void) idxs;
-    return false;
-#endif
-}
-
-int64_t ngram_gather_multi_start_cpu
-(
-    const at::Tensor& shard_fds,      // (S,) int64 CPU
-    const at::Tensor& shard_offsets,  // (S,) int64 CPU
-    const at::Tensor& shard_rows,     // (S,) int64 CPU
-    int64_t rows_per_shard,
-    int64_t row_bytes,
-    const at::Tensor& uids,           // (U,) int64 CPU, sorted ascending
-    at::Tensor out,                   // (U, row_bytes / itemsize) CPU, contiguous
-    int64_t cache_id                  // 0 = bypass hot-row cache
-)
-{
-    TORCH_CHECK(shard_fds.device().is_cpu() && shard_fds.dtype() == at::kLong && shard_fds.is_contiguous(),
-                "ngram_gather_multi_start_cpu: bad shard_fds");
-    TORCH_CHECK(shard_offsets.device().is_cpu() && shard_offsets.dtype() == at::kLong && shard_offsets.is_contiguous(),
-                "ngram_gather_multi_start_cpu: bad shard_offsets");
-    TORCH_CHECK(shard_rows.device().is_cpu() && shard_rows.dtype() == at::kLong && shard_rows.is_contiguous(),
-                "ngram_gather_multi_start_cpu: bad shard_rows");
-    TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
-                "ngram_gather_multi_start_cpu: uids must be contiguous int64 CPU");
-    TORCH_CHECK(out.device().is_cpu() && out.is_contiguous(), "ngram_gather_multi_start_cpu: bad out");
-    const int64_t S = shard_fds.numel();
-    TORCH_CHECK(S > 0 && shard_offsets.numel() == S && shard_rows.numel() == S && rows_per_shard > 0 && row_bytes > 0,
-                "ngram_gather_multi_start_cpu: bad shard metadata");
-    const int64_t U = uids.numel();
-    TORCH_CHECK(out.dim() == 2 && out.size(0) >= U && out.size(1) * out.element_size() == row_bytes,
-                "ngram_gather_multi_start_cpu: out shape");
-    if (!U) return 0;
-
-    const int64_t* fds = (const int64_t*) shard_fds.data_ptr();
-    const int64_t* offs = (const int64_t*) shard_offsets.data_ptr();
-    const int64_t* srows = (const int64_t*) shard_rows.data_ptr();
-    const int64_t* up = (const int64_t*) uids.data_ptr();
-    uint8_t* op = (uint8_t*) out.data_ptr();
-
-    for (int64_t i = 0; i < U; ++i)
-    {
-        const int64_t u = up[i];
-        TORCH_CHECK_INDEX(u >= 0, "ngram_gather_multi_start_cpu: row index out of range");
-        const int64_t s = u / rows_per_shard;
-        TORCH_CHECK_INDEX(s < S && (u - s * rows_per_shard) < srows[s],
-                          "ngram_gather_multi_start_cpu: row index out of range");
-    }
-
-    py::gil_scoped_release release;
-
-    const uint64_t cid = cache_id > 0 ? (uint64_t) cache_id : 0ULL;
-    const bool do_insert = (cid != 0ULL && U <= HotRowCache::INSERT_MAX_U);
-
-    std::vector<int64_t> misses;
-    hot_row_cache()->lookup_batch(cid, (size_t) row_bytes, up, U, op, misses);
-    if (misses.empty()) return 0;
-
-    // Coalesce consecutive missed rows belonging to the same shard into contiguous MultiRuns.
-    std::vector<MultiRun> runs;
-    runs.reserve(misses.size());
-    for (size_t m = 0; m < misses.size(); )
-    {
-        const int64_t i0 = misses[m];
-        const int64_t u0 = up[i0];
-        const int64_t s0 = u0 / rows_per_shard;
-        const int64_t local0 = u0 - s0 * rows_per_shard;
-        size_t m1 = m + 1;
-        while (m1 < misses.size())
-        {
-            const int64_t ic = misses[m1];
-            const int64_t uc = up[ic];
-            if (ic == misses[m1 - 1] + 1 && uc == up[misses[m1 - 1]] + 1 && (uc / rows_per_shard) == s0)
-                ++m1;
-            else
-                break;
-        }
-        MultiRun mr;
-        mr.fd = (int) fds[s0];
-        mr.off = offs[s0] + local0 * row_bytes;
-        mr.out_row = i0;
-        mr.count = (int64_t) (m1 - m);
-        mr.uid0 = u0;
-        mr.mmap_base = nullptr;
-        runs.push_back(mr);
-        m = m1;
-    }
-
-    #ifdef RWF_NOWAIT
-    // Try OS page cache inline on decode/small-prefill gathers so warm rows finish without waking the pool
-    // and only truly cold NVMe rows are dispatched to GatherPool.
-    constexpr size_t MULTI_INLINE_MAX_RUNS = 512;
-    if (runs.size() <= MULTI_INLINE_MAX_RUNS)
-    {
-        std::vector<MultiRun> warm_hits;
-        if (do_insert) warm_hits.reserve(runs.size());
-        size_t left = 0;
-        for (size_t r = 0; r < runs.size(); ++r)
-        {
-            const MultiRun& mr = runs[r];
-            const int64_t nbytes = mr.count * row_bytes;
-            struct iovec iov { op + mr.out_row * row_bytes, (size_t) nbytes };
-            ssize_t got = preadv2(mr.fd, &iov, 1, (off_t) mr.off, RWF_NOWAIT);
-            if (got == (ssize_t) nbytes)
-            {
-                if (do_insert) warm_hits.push_back(mr);
-            }
-            else
-            {
-                runs[left++] = mr;
-            }
-        }
-        if (do_insert && !warm_hits.empty())
-            hot_row_cache()->insert_runs(cid, (size_t) row_bytes, op, warm_hits);
-        if (!left) return 0;
-        runs.resize(left);
-    }
-    #endif
-
-    auto job = std::make_unique<GatherJob>();
-    job->is_multi = true;
-    job->row_bytes = row_bytes;
-    job->op = op;
-    job->out_owner = out;
-    job->insert_cache_id = do_insert ? cid : 0ULL;
-    job->multi_runs = std::move(runs);
-
-    size_t max_tasks = 4 * (size_t) GATHER_POOL_THREADS;
-    size_t max_workers = (size_t) GATHER_POOL_THREADS;
-    if (job->multi_runs.size() > GATHER_INLINE_MAX_RUNS)
-    {
-        std::unordered_map<int, std::vector<size_t>> by_fd;
-        for (size_t r = 0; r < job->multi_runs.size(); ++r)
-            by_fd[job->multi_runs[r].fd].push_back(r);
-        bool all_warm = true;
-        for (const auto& kv : by_fd)
-        {
-            const int fd = kv.first;
-            const auto& idxs = kv.second;
-            if (probe_multi_fd_warm(fd, job->multi_runs, idxs))
-            {
-                auto reg = mmap_cache()->get(fd);
-                if (reg)
-                {
-                    bool fit = true;
-                    for (size_t idx : idxs)
-                    {
-                        const MultiRun& mr = job->multi_runs[idx];
-                        if (mr.off < 0 || mr.off + mr.count * row_bytes > (int64_t) reg->size)
-                        {
-                            fit = false;
-                            break;
-                        }
-                    }
-                    if (fit)
-                    {
-                        const uint8_t* base = reg->base;
-                        job->multi_mmaps.push_back(std::move(reg));
-                        for (size_t idx : idxs) job->multi_runs[idx].mmap_base = base;
-                    }
-                }
-            }
-            else
-            {
-                all_warm = false;
-            }
-        }
-        if (all_warm)
-        {
-            int cpus = available_cpus();
-            max_workers = (size_t) std::max(1, std::min(cpus, 8));
-            max_tasks = std::max<size_t>(2, max_workers * 2);
-        }
-    }
-
-    const size_t n_runs = job->multi_runs.size();
-    const size_t group = (n_runs + max_tasks - 1) / max_tasks;
-    job->tasks.reserve((n_runs + group - 1) / group);
-    for (size_t r = 0; r < n_runs; r += group)
-    {
-        size_t r1 = std::min(n_runs, r + group);
-        job->tasks.emplace_back((int64_t) r, (int64_t) r1);
-    }
-
-    gather_pool()->submit(job.get(), max_workers);
-    return (int64_t) (uintptr_t) job.release();
-}
-
-void ngram_cache_invalidate_cpu(int64_t cache_id)
-{
-    hot_row_cache()->invalidate(cache_id > 0 ? (uint64_t) cache_id : 0ULL);
 }
 
 #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp
@@ -1134,11 +1251,12 @@ void ngram_dequant_kernel
     const int16_t* __restrict__ packed,   // (U, 1 + dim * K / 16)
     const int32_t* __restrict__ heads,    // (U) row of aux per ring, or null for ring index mod num_heads
     const half* __restrict__ aux,         // (num_heads, dim) bias, or signs when rotating; may be null
-    half* __restrict__ out,               // (U, dim)
+    void* __restrict__ out,               // (U, dim), half or float: element type must match f32
     const int K,
     const int words,                      // 1 + dim * K / 16
     const int num_heads,
-    const bool rotate
+    const bool rotate,
+    const bool f32
 )
 {
     const int r = blockIdx.x;
@@ -1200,7 +1318,10 @@ void ngram_dequant_kernel
     }
     else v += a;
 
-    out[(size_t) r * dim + i] = __float2half_rn(v);
+    if (f32)
+        ((float*) out)[(size_t) r * dim + i] = v;
+    else
+        ((half*) out)[(size_t) r * dim + i] = __float2half_rn(v);
 }
 
 void ngram_dequant
@@ -1209,7 +1330,7 @@ void ngram_dequant
     int64_t K,
     const c10::optional<at::Tensor>& heads,     // (U) int32 CUDA
     const c10::optional<at::Tensor>& aux,       // (num_heads, dim) half CUDA
-    at::Tensor out,                             // (U, dim) half CUDA
+    at::Tensor out,                             // (U, dim) half or float CUDA
     bool rotate
 )
 {
@@ -1217,7 +1338,7 @@ void ngram_dequant
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     TORCH_CHECK_DTYPE(packed, kShort);
-    TORCH_CHECK_DTYPE(out, kHalf);
+    TORCH_CHECK(out.scalar_type() == at::kHalf || out.scalar_type() == at::kFloat, "ngram_dequant: out must be half or float");
     TORCH_CHECK(packed.is_contiguous() && out.is_contiguous(), "ngram_dequant: contiguous inputs required");
     int64_t U = packed.size(0);
     int words = (int) packed.size(1);
@@ -1244,11 +1365,12 @@ void ngram_dequant
         (const int16_t*) packed.data_ptr(),
         heads ? (const int32_t*) heads->data_ptr() : nullptr,
         aux ? (const half*) aux->data_ptr() : nullptr,
-        (half*) out.data_ptr(),
+        out.data_ptr(),
         (int) K,
         words,
         aux ? (int) aux->size(0) : 1,
-        rotate
+        rotate,
+        out.scalar_type() == at::kFloat
     );
     cuda_check(cudaPeekAtLastError());
 }

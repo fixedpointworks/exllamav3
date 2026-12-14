@@ -1,10 +1,11 @@
 from __future__ import annotations
 import os
-import threading
 from concurrent.futures import ThreadPoolExecutor
 import torch
 from ..loader.safetensors import DiskTensorHandle
 from ..ext import exllamav3_ext as ext
+
+_NgramRowCache = getattr(ext, "NgramRowCache", None)
 
 """
 Row-addressable table behind an embedding module (token embeddings, hashed n-gram embeddings),
@@ -29,15 +30,21 @@ PREFETCH_MIN_TOKENS = 256   # positions (bsz * seq) below which prefetch() decli
 MAX_PIN_SETS = 2            # staging sets: one with the last forward's uploads in flight, one being staged
 INLINE_MAX_ROWS = 16        # rows of a table that gets read-ahead hints, below which a gather reads in line
 
-_cache_id_lock = threading.Lock()
-_next_cache_id = 0
 
-
-def _alloc_cache_id() -> int:
-    global _next_cache_id
-    with _cache_id_lock:
-        _next_cache_id += 1
-        return _next_cache_id
+def _wait_gathers(handles):
+    """Wait on every handle, then raise the first error. A native gather writes into its output through a raw
+    pointer until its handle is waited, so a failed wait must not leave the other shards' gathers running."""
+    error = None
+    for handle in handles:
+        if not handle:
+            continue
+        try:
+            ext.ngram_gather_wait_cpu(handle)
+        except BaseException as exc:
+            if error is None:
+                error = exc
+    if error is not None:
+        raise error
 
 
 class _PinSet:
@@ -83,8 +90,7 @@ class RowTable:
         self._pending = []          # queued prefetches, oldest first: {"ids", "pin", "future"}
         self._decode_pending = None # single in-flight C++ async decode prefetch
         self._decode_warm_streak = 0
-        self._cache_id = 0
-        self._shard_meta = None     # cached (fds, offsets, rows) CPU int64 tensors for multi-shard disk gather
+        self._rc = None             # optional C++ NgramRowCache (4-way TinyLFU or direct-indexed)
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
@@ -99,6 +105,55 @@ class RowTable:
             keys = [f"{key}.{suffix}"]
         return RowTable(key, keys) if keys else None
 
+    @property
+    def _rc_cap(self) -> int:
+        return self._rc.cap if self._rc is not None else 0
+
+    @property
+    def _rc_row_bytes(self) -> int:
+        return self._rc.row_bytes if self._rc is not None else 0
+
+    @property
+    def _rc_direct(self) -> bool:
+        return self._rc.direct if self._rc is not None else False
+
+    @property
+    def cache_stats(self) -> dict[str, int]:
+        rc = self._rc
+        return {"hit": rc.hits, "miss": rc.misses} if rc is not None else {"hit": 0, "miss": 0}
+
+    def _clear_cache(self):
+        rc = self._rc
+        self._rc = None
+        if rc is not None:
+            rc.clear()
+
+    def enable_cache(self, cache_mb: int = 0, budget_bytes: int | None = None) -> int:
+        """Allocate a bounded C++ RAM cache for an on-disk RowTable (4-way set-associative LFU-victim
+        with 4-bit decayed TinyLFU admission, or direct-indexed when the whole table fits). Clamped to
+        available host memory minus EXL3_HOST_MEM_RESERVE_MB so enabling a cache cannot OOM a tight-RAM
+        host. Returns slot capacity."""
+        self._clear_cache()
+        if _NgramRowCache is None or not self.on_disk or self.stores is None or self.num_rows <= 0:
+            return 0
+        budget = int(budget_bytes) if budget_bytes is not None else int(cache_mb) * 1024 * 1024
+        if budget <= 0:
+            return 0
+        from ..util.memory import host_memory_available
+        reserve_mb = int(os.environ.get("EXL3_HOST_MEM_RESERVE_MB", 2048))
+        if reserve_mb > 0:
+            avail = host_memory_available()
+            if avail is not None:
+                budget = min(budget, max(0, avail - (reserve_mb << 20)))
+        row_bytes = self.stores[0].row_bytes
+        if row_bytes <= 0 or budget <= 0:
+            return 0
+        rc = _NgramRowCache(self.num_rows, row_bytes, budget)
+        if rc.cap <= 0:
+            return 0
+        self._rc = rc
+        return rc.cap
+
     def _set_stores(self, stores: list):
         # all shards but the last must hold the same row count (row -> shard routing is a plain
         # division); the last may be short
@@ -112,11 +167,10 @@ class RowTable:
         self.num_rows = sum(s[0] for s in shapes)
         self.row_words = shapes[0][1]
         self.row_dtype = stores[0].dtype
-        self._shard_meta = None
-        self._cache_id = _alloc_cache_id() if self.on_disk else 0
+        self._clear_cache()
 
     def open(self, stc, stream_from_disk: bool, allow_bf16: bool = False, what: str | None = None,
-             lock: bool = False):
+             lock: bool = False, cache_mb: int = 0):
         """lock: hold the table in RAM and mlock() it there (stream_from_disk must be False); the locked-memory
         limit is checked before anything loads"""
         keys = self.keys
@@ -147,6 +201,8 @@ class RowTable:
                 for f in set(h.filename for h in handles):
                     stc.release_file(f)
             self._set_stores(handles)
+            if cache_mb > 0:
+                self.enable_cache(cache_mb = cache_mb)
         elif len(keys) == 1:
             # no file entry: the tensor is already in host memory (conversion)
             meta = stc.find_stc(keys[0]).get_tensor_meta(keys[0])
@@ -174,19 +230,13 @@ class RowTable:
 
     def close(self):
         self.drain_prefetch()       # queued workers still read the table; first
-        if self._cache_id and hasattr(ext, "ngram_cache_invalidate_cpu"):
-            ext.ngram_cache_invalidate_cpu(self._cache_id)
-        self._cache_id = 0
-        self._shard_meta = None
-        if self.on_disk and self.stores:
-            for h in self.stores:
-                h.close()
         if self._locked:
             from ..util.memory import unlock_host_ranges
             unlock_host_ranges(self._locked)
             self._locked = []
         self.stores = None
         self._pins = []
+        self._clear_cache()
 
     def export(self, stc) -> dict:
         """
@@ -202,7 +252,7 @@ class RowTable:
         }
 
     @staticmethod
-    def from_export(exported: dict, ram: bool = False, lock: bool = False) -> RowTable:
+    def from_export(exported: dict, ram: bool = False, lock: bool = False, cache_mb: int = 0) -> RowTable:
         """ram: read the table into this process's RAM instead of streaming it; lock: also mlock() it"""
         table = RowTable(exported["key"], exported["keys"])
         table._set_stores([
@@ -212,6 +262,8 @@ class RowTable:
         ])
         if ram or lock:
             table._load_ram(lock)
+        elif cache_mb > 0:
+            table.enable_cache(cache_mb = cache_mb)
         return table
 
     def _load_ram(self, lock: bool, chunk: int = 256 << 20):
@@ -268,6 +320,9 @@ class RowTable:
         if not self.on_disk or not hasattr(os, "posix_fadvise"):
             return
         self.hinted = True
+        rc = self._rc
+        if rc is not None and uids:
+            uids = rc.filter_uncached(uids)
         for uid in uids:
             if not 0 <= uid < self.num_rows:
                 continue            # (multimodal placeholder ids have no row)
@@ -282,9 +337,10 @@ class RowTable:
             return
         self._decode_pending = None
         try:
-            for h in entry["handles"]:
-                if h:
-                    ext.ngram_gather_wait_cpu(h)
+            _wait_gathers(entry["handles"])
+            commit = entry.get("commit")
+            if commit is not None:
+                commit(copy_out = False)
         except BaseException:
             pass
         entry["pin"].held = False
@@ -349,53 +405,37 @@ class RowTable:
         self._gather_rows(uids, pin.packed[:U])
         return U, in_order
 
-    def _disk_sig(self):
-        return tuple((h.fd, h._open_gen) for h in self.stores) if self.on_disk and self.stores else None
-
     def _match(self, ids: torch.Tensor) -> dict | None:
-        cur_sig = self._disk_sig()
-        for e in list(self._pending):
+        for e in self._pending:
             if e["ids"].shape == ids.shape and torch.equal(e["ids"], ids):
-                if cur_sig is not None and e.get("sig") != cur_sig:
-                    self._retire(e)
-                    continue
                 return e
         return None
 
-    def _ensure_shard_meta(self):
-        stores = self.stores
-        meta = self._shard_meta
-        if meta is not None:
-            sigs = meta[3]
-            if len(sigs) == len(stores) and all(
-                h.fd is not None and (h.fd, h._open_gen) == sig for h, sig in zip(stores, sigs)
-            ):
-                return meta[0], meta[1], meta[2]
-            # Shards were closed/reopened after prior reads (tracked by open_gen even if OS reuses fd);
-            # rotate cache identity so a file replaced on disk while closed can never serve stale rows.
-            if self._cache_id and hasattr(ext, "ngram_cache_invalidate_cpu"):
-                ext.ngram_cache_invalidate_cpu(self._cache_id)
-            self._cache_id = _alloc_cache_id()
-        fds_list = [h._ensure_open() for h in stores]
-        sigs = [(h.fd, h._open_gen) for h in stores]
-        fds = torch.tensor(fds_list, dtype = torch.int64)
-        offs = torch.tensor([h.abs_offset for h in stores], dtype = torch.int64)
-        rows = torch.tensor([h.num_rows for h in stores], dtype = torch.int64)
-        self._shard_meta = (fds, offs, rows, sigs)
-        return fds, offs, rows
+    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> tuple[list[int], object | None]:
+        """Start gathering rows into the pinned staging buffer. Returns (handles, commit_cb) where
+        handles is a list of non-zero C++ async gather handles (empty when all reads completed
+        inline or came from RAM) and commit_cb, if not None, must be called once all handles have
+        been waited on to copy missed rows into `out` and populate the RAM cache."""
+        rc = self._rc
+        if rc is not None and uids.numel() > 0:
+            miss_idx, miss_uids = rc.lookup(uids, out)
+            n_miss = miss_uids.numel()
+            if n_miss == 0:
+                return [], None
+            miss_out = torch.empty((n_miss, *self.stores[0].row_shape), dtype = self.row_dtype)
+            handles = self._gather_rows_uncached(miss_uids, miss_out)
 
-    def _gather_rows_async(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
-        """Start gathering rows into the pinned staging buffer. Returns a list of non-zero C++
-        async gather handles (empty when all reads completed inline or came from RAM)."""
+            def _commit(copy_out: bool = True):
+                rc.commit(miss_idx, miss_uids, miss_out, out if copy_out else None)
+
+            if not handles:
+                _commit(copy_out = True)
+                return [], None
+            return handles, _commit
+        return self._gather_rows_uncached(uids, out), None
+
+    def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
         stores = self.stores
-        if self.on_disk and hasattr(ext, "ngram_gather_multi_start_cpu"):
-            fds, offs, rows = self._ensure_shard_meta()
-            h = ext.ngram_gather_multi_start_cpu(
-                fds, offs, rows, self.rows_per_shard, stores[0].row_bytes,
-                uids if uids.is_contiguous() else uids.contiguous(),
-                out, self._cache_id,
-            )
-            return [h] if h else []
         if len(stores) > 1:
             # One searchsorted for every shard boundary
             bounds = torch.arange(1, len(stores), dtype = torch.int64) * self.rows_per_shard
@@ -443,23 +483,24 @@ class RowTable:
     def _gather_rows(self, uids: torch.Tensor, out: torch.Tensor):
         """Gather rows into the pinned staging buffer, routing shard segments (contiguous in
         the list, which must be sorted for a table of several shards) to their tensor/handle."""
-        handles = self._gather_rows_async(uids, out)
+        handles, commit = self._gather_rows_async(uids, out)
         if handles:
-            for h in handles:
-                ext.ngram_gather_wait_cpu(h)
-            if self.on_disk:
+            _wait_gathers(handles)
+            if commit is not None:
+                commit(copy_out = True)
+            if self.on_disk and uids.numel() <= 64:
                 self._decode_warm_streak = 0
         elif self.on_disk and uids.numel() <= 64:
             self._decode_warm_streak += 1
 
     @torch.inference_mode()
     def prefetch_decode(self, ids: torch.Tensor, n: int, resolve):
-        """Lightweight C++ async prefetch for decode-sized disk-streamed gathers: resolves hashes
-        inline, serves hot rows from the in-RAM cache and RWF_NOWAIT page cache, and submits any
-        cold misses directly to the C++ GatherPool without a Python ThreadPoolExecutor hop."""
+        """Lightweight C++ async prefetch for single-token disk-streamed decode: resolves hashes
+        inline, tries RWF_NOWAIT for page-cache hits, and submits any cold misses directly to the
+        C++ GatherPool without a Python ThreadPoolExecutor hop."""
         if not PREFETCH_ENABLED or self.stores is None or not self.on_disk:
             return
-        if not hasattr(ext, "ngram_gather_multi_start_cpu") and self._decode_warm_streak >= 4:
+        if self._decode_warm_streak >= 4:
             return
         self._retire_decode()
         ids_c = ids.clone() if (ids.device.type == "cpu" and ids.dtype == torch.int64 and ids.is_contiguous()) \
@@ -470,7 +511,7 @@ class RowTable:
                 pin.event.synchronize()
             uids, in_order = resolve(ids_c, pin)
             U = uids.numel()
-            handles = self._gather_rows_async(uids, pin.packed[:U])
+            handles, commit = self._gather_rows_async(uids, pin.packed[:U])
         except BaseException:
             pin.held = False
             raise
@@ -484,7 +525,7 @@ class RowTable:
             "U": U,
             "in_order": in_order,
             "handles": handles,
-            "sig": self._disk_sig(),
+            "commit": commit,
         }
 
     def prefetch(self, ids: torch.Tensor, n: int, resolve):
@@ -502,8 +543,6 @@ class RowTable:
         if self.on_disk:
             for h in self.stores:
                 h._ensure_open()    # lazy open isn't thread-safe; do it here, not on the worker
-            if hasattr(ext, "ngram_gather_multi_start_cpu"):
-                self._ensure_shard_meta()
         pin = self._acquire_pin(n)
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
@@ -511,7 +550,6 @@ class RowTable:
             "ids": ids,
             "pin": pin,
             "future": self._executor.submit(self._stage, ids, pin, resolve),
-            "sig": self._disk_sig(),
         })
 
     def lookup(
@@ -537,11 +575,7 @@ class RowTable:
         dec_entry = None
         if self._decode_pending is not None:
             dp = self._decode_pending
-            if (
-                dp["ids"].shape == ids.shape
-                and torch.equal(dp["ids"], ids)
-                and (not self.on_disk or dp.get("sig") == self._disk_sig())
-            ):
+            if dp["ids"].shape == ids.shape and torch.equal(dp["ids"], ids):
                 self._decode_pending = None
                 dec_entry = dp
                 pin = dp["pin"]
@@ -559,9 +593,10 @@ class RowTable:
                 pin = self._acquire_pin(n)
         try:
             if dec_entry is not None:
-                for h in dec_entry["handles"]:
-                    if h:
-                        ext.ngram_gather_wait_cpu(h)
+                _wait_gathers(dec_entry["handles"])
+                commit = dec_entry.get("commit")
+                if commit is not None:
+                    commit(copy_out = True)
                 U, in_order = dec_entry["U"], dec_entry["in_order"]
             else:
                 U, in_order = entry["future"].result() if entry is not None else self._stage(ids, pin, resolve)

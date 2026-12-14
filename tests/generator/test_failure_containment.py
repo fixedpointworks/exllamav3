@@ -77,6 +77,9 @@ def make_generator(pending, active = (), max_batch_size = 16):
     # No disk tier: iterate() consults it after the job stages
     generator.disk_page_cache = None
     generator.disk_cache_write_interval = 0
+    generator.model = SimpleNamespace(config = SimpleNamespace())
+    generator.sparse_head = None
+    generator._decode_hot = False
     return generator
 
 

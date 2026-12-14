@@ -256,6 +256,7 @@ python examples/chat.py -h
 | **MiniMax-M2**                                    | `MiniMaxM2ForCausalLM`                                                        |            |                       |
 | **Mistral**, **Ministral 3**, **Mistral-4** etc.  | `MistralForCausalLM`<br>`Mistral3ForConditionalGeneration`                    |     ✓     |                       |
 | **Mixtral**                                       | `MixtralForCausalLM`                                                          |            |                       |
+| **Nanbeige 4.3**                                  | `NanbeigeForCausalLM`                                                         |            |                       |
 | **NemotronH, Nemotron-3 Nano/Super**              | `NemotronHForCausalLM`                                                        |            |                       |
 | **Nemotron 3.5 Bolt**, **Nemotron 3.5 Super VL**  | `NemotronH_Omni_Reasoning_V3`                                                 |     ✓     | Image and video input |
 | **Olmo 3.1**                                      | `Olmo3ForCausalLM`                                                            |            |                       |
@@ -270,6 +271,7 @@ python examples/chat.py -h
 | **Qwen 3.5 MoE**                                  | `Qwen3_5MoeForConditionalGeneration`                                          |     ✓     |                       |
 | **Qwen 3.8-Flash-Next**                           | `Qwen4ExpForConditionalGeneration`                                            |     ✓     |                       |
 | **Seed-OSS**                                      | `SeedOssForCausalLM`                                                          |            |                       |
+| **SenseNova Loop**                                | `SenseNovaLoopForConditionalGeneration`                                       |     ✓     |                       |
 | **SmolLM**                                        | `SmolLM3ForCausalLM`                                                          |            |                       |
 | **SolarOpen**                                     | `SolarOpenForCausalLM`                                                        |            |                       |
 | **Step 3.5 Flash**                                | `Step3p5ForCausalLM`                                                          |            |                       |

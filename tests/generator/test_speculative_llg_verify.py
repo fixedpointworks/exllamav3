@@ -657,3 +657,34 @@ def test_custom_llg_subclasses_and_negative_min_new_tokens_fall_back(monkeypatch
     for k in ("ids", "accepted", "rejected", "finished", "rng_next", "filter_active", "filter_completed", "results_eos"):
         assert batched_h[k] == serial_h[k]
     assert batched_h["pass2_receive_logits"] == 4
+
+
+def test_llg_forced_prefix_and_completion_isolate_matcher_state():
+    """forced_nonterminal_prefix probes a fresh base matcher (ignoring stale state on a reused filter
+    and honoring consume_prefix); forced_completion never mutates the live matcher unless it finishes."""
+    tok = _MiniTokenizer()
+    rx = r'\{"a":[01]\}'
+    flt = LLGuidanceFilter(tok, regex = rx, eos_after_completed = True)
+    flt.is_active = True
+    fresh_prefix = flt.forced_nonterminal_prefix(16)
+    assert fresh_prefix == tok.encode_pieces('{"a":')
+
+    # Advance partially as if a prior job hit max_new_tokens mid-JSON, then reuse filter without reset()
+    for t in tok.encode_pieces('{"a":1'):
+        flt.accept_token(t)
+    assert flt.forced_nonterminal_prefix(16) == fresh_prefix
+    # Live matcher is still at '{"a":1', so forced_completion finishes with '}'
+    assert flt.forced_completion(16) == tok.encode_pieces("}")
+    assert flt.is_completed()
+
+    # Incomplete forced_completion probe must leave live matcher untouched
+    flt.reset()
+    flt.is_active = True
+    before_mask = flt.get_next_logit_mask().clone()
+    assert flt.forced_completion(16) == []
+    assert not flt.is_completed()
+    assert torch.equal(flt.get_next_logit_mask(), before_mask)
+
+    # consume_prefix is respected when probing fresh prefix
+    flt_pref = LLGuidanceFilter(tok, regex = rx, prefix_str = '{"', consume_prefix = True)
+    assert flt_pref.forced_nonterminal_prefix(16) == tok.encode_pieces('a":')

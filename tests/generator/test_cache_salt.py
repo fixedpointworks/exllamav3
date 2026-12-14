@@ -64,6 +64,9 @@ class _TrackedCache:
     def get_all_tensors(self):
         return [torch.zeros((self.num_pages, PAGE_SIZE), dtype = torch.long)]
 
+    def pages_rewritten(self, pages = None):
+        pass
+
 
 class _FakeModel:
     def __init__(self, cache: _TrackedCache):

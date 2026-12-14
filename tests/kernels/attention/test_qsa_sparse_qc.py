@@ -8,7 +8,6 @@ import torch
 
 from exllamav3.constants import PAGE_SIZE
 from exllamav3.modules.attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union
-from exllamav3.modules.attention_fn.smem import NoFittingConfig
 from testlib.attention import quant_roundtrip
 from testlib.compare import assert_rel_close
 
@@ -147,11 +146,8 @@ def test_qsa_sparse_union_qc_matches_rows(device, R, pos0, H, kvh, hd, cr, k_sel
         q, qk_p, qv_p, indices, scale,
         block_table = bt, page_size = PAGE_SIZE, qc = qc, n_kv_heads = kvh,
     )
-    try:
-        got = qsa_sparse_attend_union(
-            q, qk_p, qv_p, pool_idx, pos0, k_sel, cr, scale,
-            block_table = bt0, page_size = PAGE_SIZE, qc = qc, n_kv_heads = kvh,
-        )
-    except NoFittingConfig:
-        pytest.skip("quantized union QSA kernel exceeds shared memory on this device")
+    got = qsa_sparse_attend_union(
+        q, qk_p, qv_p, pool_idx, pos0, k_sel, cr, scale,
+        block_table = bt0, page_size = PAGE_SIZE, qc = qc, n_kv_heads = kvh,
+    )
     assert_rel_close(got, ref, 3e-3)
