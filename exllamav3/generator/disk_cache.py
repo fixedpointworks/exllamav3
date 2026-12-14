@@ -111,6 +111,9 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
                 for k, l in (cache.get_all_recurrent_layers() if hasattr(cache, "get_all_recurrent_layers") else {}).items()
             ],
         }
+        moe_sig = model.moe_reduction_signature() if model is not None and hasattr(model, "moe_reduction_signature") else None
+        if moe_sig is not None:
+            c["moe_reduction"] = [list(x) for x in moe_sig]
         parts["caches"].append(c)
     text = json.dumps(parts, sort_keys = True)
     return hashlib.blake2b(text.encode(), digest_size = 16).hexdigest(), parts

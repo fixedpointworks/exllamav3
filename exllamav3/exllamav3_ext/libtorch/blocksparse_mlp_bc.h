@@ -127,7 +127,9 @@ py::class_<BC_BlockSparseMLP, std::shared_ptr<BC_BlockSparseMLP>>(m, "BC_BlockSp
     py::arg("gate_i8"),
     py::arg("gate_sb"),
     py::arg("mode") = 0,
-    py::arg("per_expert_scale") = py::none()
+    py::arg("per_expert_scale") = py::none(),
+    py::arg("norm_k") = 0,
+    py::arg("weight_scale") = 1.0f
 )
 .def("run_bszN_routed", &BC_BlockSparseMLP::run_bszN_routed)
 .def("run_single_expert", &BC_BlockSparseMLP::run_single_expert)

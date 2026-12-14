@@ -69,6 +69,9 @@ def add_args(
     parser.add_argument("-mcs", "--moe_cpu_split", type = int, help = "Experimental: per-layer expert split — run the TAIL N routed experts of every eligible block-sparse MoE layer on the CPU, overlapping the CPU GEMMs with each layer's own GPU expert compute. Dynamic hot/cold expert placement is on by default (EXL3_MOE_CPU_SWAP=0 for static placement). Mutually exclusive with --moe_cpu_offload. Layer-split mode only; requires mul1-codebook experts. Main model only: a draft model or MTP head stays on the GPU unless --draft_moe_cpu_split is given", default = 0)
     parser.add_argument("-mcpa", "--moe_cpu_pinned_arena", action = "store_true", help = "Experimental: back the CPU MoE worker's expert arena with shared, page-locked memory, so streamed prefill DMAs experts straight out of it and --moe_cpu_split promotes experts into spare GPU slots on the fly (promote-on-miss placement). Costs ~0.2 s per GiB at load and counts the arena in both processes' RSS")
     parser.add_argument("-mct", "--moe_cpu_threads", type = int, help = "Worker thread count for --moe_cpu_offload / --moe_cpu_split (default: EXL3_MOE_CPU_THREADS env, else physical cores minus EXL3_MOE_HOST_CORES)", default = None)
+    parser.add_argument("-mtk", "--moe_top_k", type = int, help = "Test-time MoE active experts per token r (1 <= r <= k, 0 = model native k)", default = None)
+    parser.add_argument("-mnm", "--moe_norm_mode", type = str, choices = ["none", "token", "global"], help = "MoE norm correction under top-k reduction: none, token (Eq. 4), or global (Eq. 3)", default = None)
+    parser.add_argument("-mna", "--moe_norm_alpha", type = float, help = "Global MoE output scaling factor alpha (used with --moe_norm_mode global)", default = None)
     parser.add_argument("-ngl", "--ngram_lock", action = "store_true", help = "As --ngram_ram, and lock the table's pages in RAM (mlock) so they are never swapped out or reclaimed; needs RLIMIT_MEMLOCK (ulimit -l) to cover the table, or CAP_IPC_LOCK")
     parser.add_argument("-ngr", "--ngram_ram", action = "store_true", help = "Load an n-gram embedding table (PLE models, e.g. Qwen3.8-Flash-Next) fully into system RAM instead of streaming rows from disk per forward (tens of GB of RAM; avoids per-token disk reads)")
     parser.add_argument("-embd", "--embed_disk", action = "store_true", help = "Stream the token embedding table from disk per forward instead of holding it in system RAM")
@@ -138,6 +141,9 @@ def add_args(
         parser.add_argument("-dc", "--draft_confidence", type = float, help = "Confidence target for dynamic draft truncation, default: 0.4", default = 0.4)
         parser.add_argument("-dmcl", "--draft_moe_cpu_layers", type = int, help = "Experimental: like --moe_cpu_offload, but for the draft model (or MTP head)", default = 0)
         parser.add_argument("-dmcs", "--draft_moe_cpu_split", type = int, help = "Experimental: like --moe_cpu_split, but for the draft model (or MTP head), counted against its own number of routed experts per layer. Mutually exclusive with --draft_moe_cpu_layers", default = 0)
+        parser.add_argument("-dmtk", "--draft_moe_top_k", type = int, help = "Test-time MoE active experts for draft / MTP model (0 = native k, -1 = inherit --moe_top_k)", default = None)
+        parser.add_argument("-dmnm", "--draft_moe_norm_mode", type = str, choices = ["none", "token", "global"], help = "MoE norm correction for draft / MTP model: none, token, or global", default = None)
+        parser.add_argument("-dmna", "--draft_moe_norm_alpha", type = float, help = "Global MoE output scaling factor alpha for draft / MTP model", default = None)
 
 
 def get_arg_sampler(args):
@@ -232,6 +238,18 @@ def init(
         config.infer_params.moe_cpu_threads = args.moe_cpu_threads
     if getattr(args, "moe_cpu_pinned_arena", False):
         config.infer_params.moe_cpu_pinned_arena = True
+    if getattr(args, "moe_top_k", None) is not None:
+        config.infer_params.moe_top_k = args.moe_top_k
+    if getattr(args, "moe_norm_mode", None) is not None:
+        config.infer_params.moe_norm_mode = args.moe_norm_mode
+    if getattr(args, "moe_norm_alpha", None) is not None:
+        config.infer_params.moe_norm_alpha = args.moe_norm_alpha
+    if getattr(args, "draft_moe_top_k", None) is not None:
+        config.infer_params.draft_moe_top_k = args.draft_moe_top_k
+    if getattr(args, "draft_moe_norm_mode", None) is not None:
+        config.infer_params.draft_moe_norm_mode = args.draft_moe_norm_mode
+    if getattr(args, "draft_moe_norm_alpha", None) is not None:
+        config.infer_params.draft_moe_norm_alpha = args.draft_moe_norm_alpha
     if getattr(args, "ngram_ram", False):
         config.infer_params.ngram_stream_from_disk = False
     if getattr(args, "ngram_lock", False):
@@ -264,6 +282,7 @@ def init(
         if dmclt is not None:
             draft_config.infer_params.moe_cpu_threads = dmclt
         draft_config.infer_params.moe_cpu_pinned_arena = config.infer_params.moe_cpu_pinned_arena
+        config.infer_params.apply_draft_moe_reduction(draft_config.infer_params)
     else:
         draft_config = None
 

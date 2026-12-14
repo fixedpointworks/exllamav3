@@ -80,6 +80,38 @@ class InferParams:
         # holding it in system RAM. Works for quantized and unquantized tables. Set before
         # loading the model
         self.embed_stream_from_disk = os.environ.get("EXL3_EMBED_STREAM", "0") != "0"
+        # Test-time MoE expert reduction ("Watch Your Norms", arXiv:2612.13386):
+        # Reduce active routed experts per token from training k to r (0 keeps native k), with
+        # norm correction mode in {"none", "token", "global"} and scalar moe_norm_alpha > 0.
+        self.moe_top_k = int(os.environ.get("EXL3_MOE_TOP_K", 0))
+        self.moe_norm_mode = (os.environ.get("EXL3_MOE_NORM_MODE", "none").strip().lower() or "none")
+        self.moe_norm_alpha = float(os.environ.get("EXL3_MOE_NORM_ALPHA", 1.0))
+        # Independent override for draft / MTP components (0 keeps native k; -1 inherits trunk).
+        self.draft_moe_top_k = int(os.environ.get("EXL3_DRAFT_MOE_TOP_K", 0))
+        self.draft_moe_norm_mode = os.environ.get("EXL3_DRAFT_MOE_NORM_MODE", "").strip().lower() or None
+        raw_draft_alpha = os.environ.get("EXL3_DRAFT_MOE_NORM_ALPHA", "").strip()
+        self.draft_moe_norm_alpha = float(raw_draft_alpha) if raw_draft_alpha else None
+
+    def resolve_moe_reduction(self, component: str = "text") -> tuple[int, str, float]:
+        """Resolve effective (top_k, norm_mode, norm_alpha) for trunk ('text') or draft/MTP."""
+        if component == "text":
+            return self.moe_top_k, self.moe_norm_mode, self.moe_norm_alpha
+        if self.draft_moe_top_k == -1:
+            mode = self.draft_moe_norm_mode if self.draft_moe_norm_mode is not None else self.moe_norm_mode
+            alpha = self.draft_moe_norm_alpha if self.draft_moe_norm_alpha is not None else self.moe_norm_alpha
+            return self.moe_top_k, mode, alpha
+        if self.draft_moe_top_k < 0:
+            raise ValueError(f"draft_moe_top_k must be >= 0 or -1 (inherit), got {self.draft_moe_top_k}")
+        mode = self.draft_moe_norm_mode or "none"
+        alpha = self.draft_moe_norm_alpha if self.draft_moe_norm_alpha is not None else 1.0
+        return self.draft_moe_top_k, mode, alpha
+
+    def apply_draft_moe_reduction(self, draft_infer_params: "InferParams"):
+        """Apply this trunk config's draft MoE reduction settings onto a separate draft model's InferParams."""
+        dtk, dmode, dalpha = self.resolve_moe_reduction("draft")
+        draft_infer_params.moe_top_k = dtk
+        draft_infer_params.moe_norm_mode = dmode
+        draft_infer_params.moe_norm_alpha = dalpha
 
     def use_mgemm(self, K: int, out_features: int, mul1: bool = False, device = None) -> bool:
         # Unfusing only pays when the separate GEMV calls can actually take the int8 path, which

@@ -219,6 +219,8 @@ struct BC_BlockSparseMLP
     c10::optional<at::Tensor> router_gate_sb;
     float router_scale = 1.0f;
     int router_act = 0;
+    int router_norm_k = 0;
+    float router_weight_scale = 1.0f;
 
     void set_router
     (
@@ -230,7 +232,9 @@ struct BC_BlockSparseMLP
         c10::optional<at::Tensor> gate_i8,
         c10::optional<at::Tensor> gate_sb,
         int mode = 0,
-        c10::optional<at::Tensor> per_expert_scale = c10::nullopt
+        c10::optional<at::Tensor> per_expert_scale = c10::nullopt,
+        int norm_k = 0,
+        float weight_scale = 1.0f
     );
 
     void run_bszN_routed

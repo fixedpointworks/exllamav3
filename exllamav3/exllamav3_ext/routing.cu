@@ -473,6 +473,7 @@ __global__ void routing_ds3_nogroup_topk_kernel
     const float scaling_factor,
     const int num_experts,
     const int K,
+    const int K_norm,
     const int bsz
 )
 {
@@ -505,11 +506,11 @@ __global__ void routing_ds3_nogroup_topk_kernel
     {
         float o;
         int out_idx;
-        warp_topk_shared(sh_key, sh_payload, num_experts, K, o, out_idx);
-        if (lane_id < K && !bias)
+        warp_topk_shared(sh_key, sh_payload, num_experts, K_norm, o, out_idx);
+        if (lane_id < K_norm && !bias)
             o = routing_act<ACT>(o);
 
-        float sum = warp_reduce_sum_first_k(o, K) + 1e-20f;
+        float sum = warp_reduce_sum_first_k(o, K_norm) + 1e-20f;
         if (lane_id < K)
         {
             topk_indices[lane_id] = (int64_t) out_idx;
@@ -653,6 +654,8 @@ __global__ void routing_std_topk_kernel
     const half* __restrict__ bias,
     int num_experts,
     int K,
+    int K_norm,
+    float weight_scale,
     int bsz
 )
 {
@@ -696,10 +699,14 @@ __global__ void routing_std_topk_kernel
     {
         float e;
         int out_idx;
-        warp_topk_shared(sh_key, nullptr, num_experts, K, e, out_idx);
-        e = lane_id < K ? exp_det(e - max_logit) : 0.0f;
-        float sum = warp_reduce_sum_first_k(e, K) + 1e-20f;
+        // K_norm >= K: select top-K_norm to normalize over training-time mass (token alpha,
+        // arXiv:2612.13386 Eq. 4) while emitting only the top-K active experts.
+        warp_topk_shared(sh_key, nullptr, num_experts, K_norm, e, out_idx);
+        e = lane_id < K_norm ? exp_det(e - max_logit) : 0.0f;
+        float sum = warp_reduce_sum_first_k(e, K_norm) + 1e-20f;
         e /= sum;
+        if (weight_scale != 1.0f)
+            e *= weight_scale;
 
         if (lane_id < K)
         {
@@ -839,6 +846,7 @@ __global__ void routing_ds3_group_topk_kernel
     const float scaling_factor,
     const int num_experts,
     const int K,
+    const int K_norm,
     const int n_group,
     const int topk_group
 )
@@ -926,8 +934,8 @@ __global__ void routing_ds3_group_topk_kernel
     {
         float o;
         int out_idx;
-        warp_topk_shared(sh_key, sh_payload, num_experts, K, o, out_idx);
-        float sum = warp_reduce_sum_first_k(o, K) + 1e-20f;
+        warp_topk_shared(sh_key, sh_payload, num_experts, K_norm, o, out_idx);
+        float sum = warp_reduce_sum_first_k(o, K_norm) + 1e-20f;
         if (lane_id < K)
         {
             topk_indices[lane_id] = (int64_t) out_idx;
@@ -1206,7 +1214,8 @@ void routing_ds3_group
     const float scaling_factor,
     const int act_fn,
     const int n_group,
-    const int topk_group
+    const int topk_group,
+    const int norm_k
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -1225,14 +1234,16 @@ void routing_ds3_group
     int bsz = scores.size(0);
     int num_experts = scores.size(1);
     int K = topk_indices.size(1);
+    TORCH_CHECK(norm_k >= 0, "routing_ds3_group: norm_k must be >= 0");
+    int K_norm = norm_k > 0 ? norm_k : K;
 
     TORCH_CHECK(num_experts <= MAX_NUM_EXPERTS, "Too many experts");
-    TORCH_CHECK(K <= MAX_K, "Too many experts per token");
-    TORCH_CHECK(num_experts > 0 && K > 0 && K <= num_experts, "routing_ds3_group: bad K / expert count");
+    TORCH_CHECK(K <= MAX_K && K_norm <= MAX_K, "Too many experts per token");
+    TORCH_CHECK(num_experts > 0 && K > 0 && K_norm >= K && K_norm <= num_experts, "routing_ds3_group: bad K / expert count");
     TORCH_CHECK(n_group > 0 && num_experts % n_group == 0, "routing_ds3_group: n_group must divide the expert count");
     TORCH_CHECK(n_group <= MAX_NUM_EXPERTS, "routing_ds3_group: too many groups");
     TORCH_CHECK(topk_group > 0 && topk_group <= n_group, "routing_ds3_group: topk_group out of range");
-    TORCH_CHECK(K <= topk_group * (num_experts / n_group), "routing_ds3_group: K exceeds the eligible experts");
+    TORCH_CHECK(K_norm <= topk_group * (num_experts / n_group), "routing_ds3_group: K exceeds the eligible experts");
     TORCH_CHECK(!bias.has_value() || bias.value().numel() == num_experts, "routing_ds3_group: bias size");
     if (bsz == 0) return;
 
@@ -1251,6 +1262,7 @@ void routing_ds3_group
         scaling_factor,
         num_experts,
         K,
+        K_norm,
         n_group,
         topk_group
     );
@@ -1307,7 +1319,8 @@ void routing_ds3_nogroup
     const c10::optional<at::Tensor>& gate_t,
     const int act_fn,
     const c10::optional<at::Tensor>& gate_i8,
-    const c10::optional<at::Tensor>& gate_sb
+    const c10::optional<at::Tensor>& gate_sb,
+    const int norm_k
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -1329,10 +1342,12 @@ void routing_ds3_nogroup
     int bsz = scores.size(0);
     int num_experts = scores.size(1);
     int K = topk_indices.size(1);
+    TORCH_CHECK(norm_k >= 0, "routing_ds3_nogroup: norm_k must be >= 0");
+    int K_norm = norm_k > 0 ? norm_k : K;
 
     TORCH_CHECK(num_experts <= MAX_NUM_EXPERTS, "Too many experts");
-    TORCH_CHECK(K <= MAX_K, "Too many experts per token");
-    TORCH_CHECK(K <= num_experts, "K cannot exceed number of experts");
+    TORCH_CHECK(K <= MAX_K && K_norm <= MAX_K, "Too many experts per token");
+    TORCH_CHECK(K_norm >= K && K_norm <= num_experts, "K cannot exceed number of experts");
     TORCH_CHECK(num_experts > 0, "routing_ds3_nogroup: top-k over an empty expert set");
     TORCH_CHECK(K > 0, "routing_ds3_nogroup: K = 0 (the weights normalize over an empty selection)");
     TORCH_CHECK(hidden.numel() == (int64_t) bsz * hidden.size(-1), "routing_ds3_nogroup: hidden and scores row counts differ");
@@ -1340,7 +1355,7 @@ void routing_ds3_nogroup
 
 #if defined(USE_ROCM)
     // RDNA: bsz 1 router GEMV + top-k in one launch (rocm/routing_fused_rdna.cuh)
-    if (routing_ds3_nogroup_fused_try(hidden, gate_t, scores, bias, topk_indices, topk_weights, scaling_factor, act_fn, stream))
+    if (K_norm == K && routing_ds3_nogroup_fused_try(hidden, gate_t, scores, bias, topk_indices, topk_weights, scaling_factor, act_fn, stream))
         return;
 #endif
 
@@ -1363,6 +1378,7 @@ void routing_ds3_nogroup
         scaling_factor,
         num_experts,
         K,
+        K_norm,
         bsz
     );
     cuda_check(cudaPeekAtLastError());
@@ -1377,7 +1393,8 @@ void routing_ds3_nogroup_logits
     at::Tensor topk_weights,
     const float scaling_factor,
     const bool use_topk,
-    const int act_fn
+    const int act_fn,
+    const int norm_k
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -1395,10 +1412,12 @@ void routing_ds3_nogroup_logits
     int bsz = scores.size(0);
     int num_experts = scores.size(1);
     int K = topk_indices.size(1);
+    TORCH_CHECK(norm_k >= 0, "routing_ds3_nogroup_logits: norm_k must be >= 0");
+    int K_norm = norm_k > 0 ? norm_k : K;
 
     TORCH_CHECK(num_experts <= MAX_NUM_EXPERTS, "Too many experts");
-    TORCH_CHECK(K <= MAX_K, "Too many experts per token");
-    TORCH_CHECK(K <= num_experts, "K cannot exceed number of experts");
+    TORCH_CHECK(K <= MAX_K && K_norm <= MAX_K, "Too many experts per token");
+    TORCH_CHECK(K_norm >= K && K_norm <= num_experts, "K cannot exceed number of experts");
     TORCH_CHECK(num_experts > 0, "routing_ds3_nogroup_logits: top-k over an empty expert set");
     TORCH_CHECK(K > 0, "routing_ds3_nogroup_logits: K = 0 (the weights normalize over an empty selection)");
 
@@ -1407,7 +1426,7 @@ void routing_ds3_nogroup_logits
 
     // The radix-sort variant merges K of every 32 candidates per stage, which stops converging
     // past K = 16 (the iterative kernel is the one the model paths use)
-    TORCH_CHECK(use_topk || K <= 16, "routing_ds3_nogroup_logits: radix-sort kernel supports K <= 16");
+    TORCH_CHECK(use_topk || (K <= 16 && K_norm == K), "routing_ds3_nogroup_logits: radix-sort kernel supports K <= 16 and norm_k == K");
     if (bsz == 0) return;
     if (use_topk)
     {
@@ -1424,6 +1443,7 @@ void routing_ds3_nogroup_logits
             scaling_factor,
             num_experts,
             K,
+            K_norm,
             bsz
         );
     }
@@ -1868,7 +1888,9 @@ void routing_std
     const c10::optional<at::Tensor>& gate_t,
     const c10::optional<at::Tensor>& bias,
     const c10::optional<at::Tensor>& gate_i8,
-    const c10::optional<at::Tensor>& gate_sb
+    const c10::optional<at::Tensor>& gate_sb,
+    const int norm_k,
+    const float weight_scale
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -1891,10 +1913,12 @@ void routing_std
     int bsz = scores.size(0);
     int num_experts = scores.size(1);
     int K = topk_indices.size(1);
+    TORCH_CHECK(norm_k >= 0, "routing_std: norm_k must be >= 0");
+    int K_norm = norm_k > 0 ? norm_k : K;
 
     TORCH_CHECK(num_experts <= MAX_NUM_EXPERTS, "Too many experts");
-    TORCH_CHECK(K <= MAX_K, "Too many experts per token");
-    TORCH_CHECK(K <= num_experts, "K cannot exceed number of experts");
+    TORCH_CHECK(K <= MAX_K && K_norm <= MAX_K, "Too many experts per token");
+    TORCH_CHECK(K_norm >= K && K_norm <= num_experts, "K cannot exceed number of experts");
     TORCH_CHECK_DTYPE_OPT(bias, kHalf);
     TORCH_CHECK_SHAPES_OPT(bias, 0, scores, 1, 1);
     TORCH_CHECK(num_experts > 0, "routing_std: top-k over an empty expert set");
@@ -1922,6 +1946,8 @@ void routing_std
             (const half*) OPTPTR(bias),
             num_experts,
             K,
+            K_norm,
+            weight_scale,
             bsz
         );
     }
@@ -1937,6 +1963,8 @@ void routing_std
             (const half*) OPTPTR(bias),
             num_experts,
             K,
+            K_norm,
+            weight_scale,
             bsz
         );
     }
@@ -1951,7 +1979,9 @@ void routing_std_logits
     at::Tensor topk_weights,
     const c10::optional<at::Tensor>& per_expert_scale,
     const bool use_topk,
-    const c10::optional<at::Tensor>& bias
+    const c10::optional<at::Tensor>& bias,
+    const int norm_k,
+    const float weight_scale
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(scores.device());
@@ -1972,17 +2002,20 @@ void routing_std_logits
     int bsz = scores.size(0);
     int num_experts = scores.size(1);
     int K = topk_indices.size(1);
+    TORCH_CHECK(norm_k >= 0, "routing_std_logits: norm_k must be >= 0");
+    int K_norm = norm_k > 0 ? norm_k : K;
 
     TORCH_CHECK(num_experts <= MAX_NUM_EXPERTS, "Too many experts");
-    TORCH_CHECK(K <= MAX_K, "Too many experts per token");
-    TORCH_CHECK(K <= num_experts, "K cannot exceed number of experts");
+    TORCH_CHECK(K <= MAX_K && K_norm <= MAX_K, "Too many experts per token");
+    TORCH_CHECK(K_norm >= K && K_norm <= num_experts, "K cannot exceed number of experts");
     TORCH_CHECK(num_experts > 0, "routing_std_logits: top-k over an empty expert set");
     TORCH_CHECK(K > 0, "routing_std_logits: K = 0 (the weights normalize over an empty selection)");
 
     int num_warps = CEIL_DIVIDE(num_experts, 32);
     int num_threads = num_warps * 32;
 
-    TORCH_CHECK(use_topk || K <= 16, "routing_std_logits: radix-sort kernel supports K <= 16");
+    TORCH_CHECK(use_topk || (K <= 16 && K_norm == K && weight_scale == 1.0f),
+                "routing_std_logits: radix-sort kernel supports K <= 16, norm_k == K, weight_scale == 1");
     TORCH_CHECK(use_topk || (!f32 && !bias.has_value()), "routing_std_logits: radix-sort kernel requires half scores without bias");
     if (bsz == 0) return;
     if (use_topk)
@@ -1999,6 +2032,8 @@ void routing_std_logits
                 (const half*) OPTPTR(bias),
                 num_experts,
                 K,
+                K_norm,
+                weight_scale,
                 bsz
             );
         }
@@ -2013,6 +2048,8 @@ void routing_std_logits
                 (const half*) OPTPTR(bias),
                 num_experts,
                 K,
+                K_norm,
+                weight_scale,
                 bsz
             );
         }

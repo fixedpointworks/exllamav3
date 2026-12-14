@@ -1,4 +1,5 @@
 from __future__ import annotations
+import json
 import os
 import torch
 from typing import TYPE_CHECKING
@@ -1449,6 +1450,23 @@ class Job:
                 if ff:
                     self._prefill_forced_prefix = ff
                     seq0.sequence_ids.append(torch.tensor([ff], dtype = torch.long))
+
+        # Isolate cached pages and recurrent checkpoints across active MoE expert reduction configs
+        # (including hot-switching via Model.set_moe_expert_reduction). Native k/none/1.0 keeps
+        # salt_hash identical to vanilla behavior.
+        moe_sig = []
+        for role, m in (("m", generator.model), ("d", getattr(generator, "draft_model", None))):
+            sig_fn = getattr(m, "moe_reduction_signature", None)
+            sig = sig_fn() if callable(sig_fn) else None
+            if sig is not None:
+                moe_sig.append((role, sig))
+        if moe_sig:
+            eff_salt = json.dumps([self.cache_salt, moe_sig], separators = (",", ":"))
+            self.salt_hash = cache_salt_hash(eff_salt)
+        else:
+            self.salt_hash = cache_salt_hash(self.cache_salt)
+        for seq in self.sequences:
+            seq.salt_hash = self.salt_hash
 
         # Hash full pages of input IDs. Deduct any prefill-injected prefix from the physical KV
         # reservation only (already counted in sequence_ids) while keeping logical generation limits intact.

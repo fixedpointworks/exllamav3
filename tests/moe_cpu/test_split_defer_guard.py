@@ -59,6 +59,7 @@ def _stub_load(stc, perm):
     m.routing_gate = gate
     m.modules = [gate, expert]
     m.e_score_correction_bias_key = m.e_score_bias_vl_key = m.tid2eid_key = m.per_expert_scale_key = None
+    m._apply_infer_params_expert_reduction = lambda: None
     m.cpu_maybe_offload_load = lambda device, **kwargs: False
     def split_load(device, **kwargs):
         m.cpu_split_first = 28

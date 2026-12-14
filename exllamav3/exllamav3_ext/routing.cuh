@@ -20,7 +20,8 @@ void routing_ds3_group
     const float scaling_factor,
     const int act_fn,
     const int n_group,
-    const int topk_group
+    const int topk_group,
+    const int norm_k = 0
 );
 
 void routing_gemv_f32
@@ -40,10 +41,10 @@ void routing_ds3_nogroup
     at::Tensor topk_weights,
     const float scaling_factor,
     const c10::optional<at::Tensor>& gate_t,
-    const int act_fn
-,
+    const int act_fn,
     const c10::optional<at::Tensor>& gate_i8,
-    const c10::optional<at::Tensor>& gate_sb
+    const c10::optional<at::Tensor>& gate_sb,
+    const int norm_k = 0
 );
 
 void routing_ds3_nogroup_logits
@@ -54,7 +55,8 @@ void routing_ds3_nogroup_logits
     at::Tensor topk_weights,
     const float scaling_factor,
     const bool use_topk,
-    const int act_fn
+    const int act_fn,
+    const int norm_k = 0
 );
 
 void moe_split_map
@@ -115,10 +117,11 @@ void routing_std
     at::Tensor topk_weights,
     const c10::optional<at::Tensor>& per_expert_scale,
     const c10::optional<at::Tensor>& gate_t,
-    const c10::optional<at::Tensor>& bias
-,
+    const c10::optional<at::Tensor>& bias,
     const c10::optional<at::Tensor>& gate_i8,
-    const c10::optional<at::Tensor>& gate_sb
+    const c10::optional<at::Tensor>& gate_sb,
+    const int norm_k = 0,
+    const float weight_scale = 1.0f
 );
 
 void routing_std_logits
@@ -128,5 +131,7 @@ void routing_std_logits
     at::Tensor topk_weights,
     const c10::optional<at::Tensor>& per_expert_scale,
     const bool use_topk,
-    const c10::optional<at::Tensor>& bias = c10::nullopt
+    const c10::optional<at::Tensor>& bias = c10::nullopt,
+    const int norm_k = 0,
+    const float weight_scale = 1.0f
 );

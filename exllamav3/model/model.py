@@ -62,6 +62,41 @@ class Model(Model_TPMixin, Model_LSMixin):
         return self.modules_dict[key]
 
 
+    def set_moe_expert_reduction(
+        self,
+        top_k: int | None = None,
+        norm_mode: str = "none",
+        norm_alpha: float = 1.0,
+    ):
+        """Configure test-time MoE top-k expert reduction and norm rescaling atomically on all BlockSparseMLP layers."""
+        if getattr(self, "loaded_tp", False):
+            raise RuntimeError(
+                "set_moe_expert_reduction() is not supported on a loaded tensor-parallel model; "
+                "configure config.infer_params before load()"
+            )
+        from ..modules.block_sparse_mlp import BlockSparseMLP
+        targets = [m for m in self if isinstance(m, BlockSparseMLP) and m.router_type != "sqrtsp_hash"]
+        validated = [(m, m._check_expert_reduction(top_k, norm_mode, norm_alpha)) for m in targets]
+        for m, (r, mode, alpha) in validated:
+            m._apply_expert_reduction(r, mode, alpha)
+
+
+    def moe_reduction_signature(self) -> tuple | None:
+        """Canonical non-default active MoE reduction settings across all BlockSparseMLP layers, or None."""
+        from ..modules.block_sparse_mlp import BlockSparseMLP
+        entries = tuple(
+            (m.key, m.num_experts_per_tok, m.moe_norm_mode, m.moe_norm_alpha)
+            for m in self
+            if isinstance(m, BlockSparseMLP)
+            and (
+                m.num_experts_per_tok != m.num_experts_per_tok_orig
+                or m.moe_norm_mode != "none"
+                or m.moe_norm_alpha != 1.0
+            )
+        )
+        return entries or None
+
+
     @cached_property
     def _get_cache_layers(self):
         return [m for m in self if m.caps.get("kv_cache")]

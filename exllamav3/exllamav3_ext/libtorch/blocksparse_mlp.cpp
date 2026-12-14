@@ -238,7 +238,9 @@ void BC_BlockSparseMLP::set_router
     c10::optional<at::Tensor> gate_i8,
     c10::optional<at::Tensor> gate_sb,
     int mode,
-    c10::optional<at::Tensor> per_expert_scale
+    c10::optional<at::Tensor> per_expert_scale,
+    int norm_k,
+    float weight_scale
 )
 {
     router_gate = std::move(gate);
@@ -250,6 +252,8 @@ void BC_BlockSparseMLP::set_router
     router_gate_sb = std::move(gate_sb);
     router_mode = mode;
     router_per_expert_scale = std::move(per_expert_scale);
+    router_norm_k = norm_k;
+    router_weight_scale = weight_scale;
     has_router = true;
 }
 
@@ -275,12 +279,14 @@ void BC_BlockSparseMLP::run_bszN_routed
         if (router_mode == 1)
         {
             routing_std(y, router_gate, scores, selected_experts, routing_weights, router_per_expert_scale,
-                        router_gate_t, router_bias, router_gate_i8, router_gate_sb);
+                        router_gate_t, router_bias, router_gate_i8, router_gate_sb,
+                        router_norm_k, router_weight_scale);
         }
         else
         {
-            routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
-                                router_gate_t, router_act, router_gate_i8, router_gate_sb);
+            routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights,
+                                router_scale, router_gate_t, router_act,
+                                router_gate_i8, router_gate_sb, router_norm_k);
         }
 #if defined(USE_ROCM)
         if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights, sh_o, sh_ready_ev)) return;
@@ -291,12 +297,14 @@ void BC_BlockSparseMLP::run_bszN_routed
     if (router_mode == 1)
     {
         routing_std(y, router_gate, scores, selected_experts, routing_weights, router_per_expert_scale,
-                    router_gate_t, router_bias, router_gate_i8, router_gate_sb);
+                    router_gate_t, router_bias, router_gate_i8, router_gate_sb,
+                    router_norm_k, router_weight_scale);
     }
     else
     {
-        routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
-                            router_gate_t, router_act, router_gate_i8, router_gate_sb);
+        routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights,
+                            router_scale, router_gate_t, router_act,
+                            router_gate_i8, router_gate_sb, router_norm_k);
     }
     run_bszN(y, selected_experts, routing_weights);
 }

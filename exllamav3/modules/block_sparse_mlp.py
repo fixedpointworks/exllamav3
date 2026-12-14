@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import math
 import os
 import torch
 import torch.nn.functional as F
@@ -191,7 +192,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         frange_dim: int = 0,
         gate_up_interleaved: bool = False,
         alt_residual_channel: bool = False,
-        qbits_key: str = "bits"
+        qbits_key: str = "bits",
+        num_experts_per_tok_orig: int | None = None,
+        moe_norm_mode: str = "none",
+        moe_norm_alpha: float = 1.0,
     ):
         super().__init__(config, key, None)
 
@@ -214,6 +218,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.intermediate_size_padded = (intermediate_size + 127) // 128 * 128
         self.num_experts = num_experts
         self.num_experts_per_tok = num_experts_per_tok
+        self.num_experts_per_tok_orig = num_experts_per_tok_orig or num_experts_per_tok
+        self.moe_norm_mode = moe_norm_mode
+        self.moe_norm_alpha = float(moe_norm_alpha)
+        self._loaded_k_cap: int | None = None
+        self._loaded_bszn_rows: int | None = None
         self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
         self.num_local_experts = num_local_experts if num_local_experts is not None else num_experts
         self.hidden_size = hidden_size
@@ -589,6 +598,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Temp buffers for graph, dq and fused-bsz1 paths
         numex = self.num_experts_per_tok
+        self._loaded_k_cap = numex
         H = self.expert_size
         # The gate/up input width and the down output width are the (possibly 128-padded)
         # quantized dims; both equal H for aligned models
@@ -603,6 +613,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # (g_tensor_cache is exact-shape-keyed and never evicts -- growing a differently-shaped
         # second entry under the same name would silently double memory forever)
         bszn_rows = self._bszn_cap() * numex
+        self._loaded_bszn_rows = bszn_rows
 
         temp_hidden = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, bszn_rows), Hi), torch.half, "moe1_temp_hidden")
         temp_interm = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, 2 * bszn_rows), I), self.interm_dtype, "moe1_temp_interm")
@@ -778,6 +789,115 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
 
 
+    def _validate_expert_reduction(self, top_k: int | None, norm_mode: str, norm_alpha: float) -> tuple[int, str, float]:
+        mode = (norm_mode or "none").strip().lower()
+        if mode not in ("none", "token", "global"):
+            raise ValueError(f"{self.key}: moe_norm_mode must be 'none', 'token', or 'global', got {norm_mode!r}")
+        alpha = float(norm_alpha)
+        if not math.isfinite(alpha) or alpha <= 0.0:
+            raise ValueError(f"{self.key}: moe_norm_alpha must be finite and > 0, got {alpha}")
+        k_orig = self.num_experts_per_tok_orig
+        if top_k is None or top_k == 0:
+            r = k_orig
+        else:
+            if isinstance(top_k, bool) or not isinstance(top_k, int):
+                raise ValueError(f"{self.key}: moe_top_k must be an int, got {top_k!r}")
+            r = top_k
+        if r < 1 or r > k_orig:
+            raise ValueError(f"{self.key}: moe_top_k must be in [1, {k_orig}], got {r}")
+        if (
+            self.routed_post_norm is not None
+            and mode == "token"
+            and r < k_orig
+            and self.router_type not in ("std", "std_bias")
+        ):
+            raise NotImplementedError(
+                f"{self.key}: token norm mode with routed_post_norm requires std/std_bias router, got {self.router_type!r}"
+            )
+        return r, mode, alpha
+
+
+    def _apply_infer_params_expert_reduction(self):
+        if self.config is None or self.router_type == "sqrtsp_hash":
+            return
+        ip = self.config.infer_params
+        comp = getattr(ip, "moe_cpu_component", "text")
+        top_k, mode, alpha = ip.resolve_moe_reduction(comp)
+        if (top_k is None or top_k == 0) and mode == "none" and alpha == 1.0:
+            return
+        r, mode, alpha = self._validate_expert_reduction(top_k, mode, alpha)
+        self.num_experts_per_tok = r
+        self.moe_norm_mode = mode
+        self.moe_norm_alpha = alpha
+        self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
+
+
+    def _routing_norm_params(self) -> tuple[int, float, bool]:
+        """Effective (norm_k, weight_scale, capture_token_alpha) for routing kernels.
+        Without routed_post_norm, both token alpha (Eq. 4, norm_k = k_orig) and global alpha
+        (Eq. 3, weight_scale = alpha) fold into the routing weights (zero extra kernel launches
+        on CUDA). With routed_post_norm (e.g. Gemma4), rescaling runs after the post-norm."""
+        r = self.num_experts_per_tok
+        k_orig = self.num_experts_per_tok_orig
+        mode = self.moe_norm_mode
+        alpha = self.moe_norm_alpha
+        if self.routed_post_norm is not None:
+            return 0, 1.0, (mode == "token" and r < k_orig)
+        if mode == "token" and r < k_orig:
+            return k_orig, 1.0, False
+        if mode == "global":
+            return 0, alpha, False
+        return 0, 1.0, False
+
+
+    def _check_expert_reduction(self, top_k: int | None, norm_mode: str, norm_alpha: float) -> tuple[int, str, float]:
+        r, mode, alpha = self._validate_expert_reduction(top_k, norm_mode, norm_alpha)
+        if self._loaded_k_cap is not None and r > self._loaded_k_cap:
+            raise ValueError(
+                f"{self.key}: cannot raise moe_top_k to {r} past loaded buffer capacity {self._loaded_k_cap}"
+            )
+        if (self.cpu_offload or self.cpu_split_first is not None) and r != self.num_experts_per_tok:
+            raise ValueError(
+                f"{self.key}: changing moe_top_k in place is not supported with CPU MoE offload/split"
+            )
+        return r, mode, alpha
+
+
+    def _apply_expert_reduction(self, r: int, mode: str, alpha: float):
+        self.num_experts_per_tok = r
+        self.moe_norm_mode = mode
+        self.moe_norm_alpha = alpha
+        self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
+        self.bc_routable = None
+        if self.routing_cfg is not None:
+            norm_k, weight_scale, capture_token_alpha = self._routing_norm_params()
+            self.routing_cfg.num_experts_per_tok = r
+            self.routing_cfg.orig_num_experts_per_tok = self.num_experts_per_tok_orig
+            self.routing_cfg.norm_k = norm_k
+            self.routing_cfg.weight_scale = weight_scale
+            self.routing_cfg.capture_token_alpha = capture_token_alpha
+            self.routing_cfg.last_token_alpha = None
+            if self.routing_cfg.selected_experts_bsz1.shape[1] != r:
+                self.routing_cfg.selected_experts_bsz1 = torch.empty((1, r), dtype = torch.long, device = self.device)
+                self.routing_cfg.routing_weights_bsz1 = torch.empty((1, r), dtype = torch.half, device = self.device)
+        if self.bcast_sel_bsz1 is not None and self.bcast_sel_bsz1.shape[1] != r:
+            self.bcast_sel_bsz1 = None
+            self.bcast_weights_bsz1 = None
+
+
+    def set_expert_reduction(
+        self,
+        top_k: int | None = None,
+        norm_mode: str = "none",
+        norm_alpha: float = 1.0,
+    ):
+        """Update test-time top-k expert reduction and norm rescaling in place on a loaded layer."""
+        if self.router_type == "sqrtsp_hash":
+            return
+        r, mode, alpha = self._check_expert_reduction(top_k, norm_mode, norm_alpha)
+        self._apply_expert_reduction(r, mode, alpha)
+
+
     def load_routing(self, **kwargs):
 
         per_expert_scale = self.per_expert_scale
@@ -793,6 +913,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             else:
                 per_expert_scale = (per_expert_scale.float() * self.interm_div).to(torch.bfloat16)
 
+        norm_k, weight_scale, capture_token_alpha = self._routing_norm_params()
         router_logits_bsz1 = torch.empty((1, self.num_experts), dtype = self.router_dtype, device = self.device)
         routing_weights_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.half, device = self.device)
         selected_experts_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.long, device = self.device)
@@ -815,6 +936,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             topk_group = self.topk_group,
             per_expert_scale = per_expert_scale,
             logits_dtype = self.router_dtype,
+            norm_k = norm_k,
+            weight_scale = weight_scale,
+            orig_num_experts_per_tok = self.num_experts_per_tok_orig,
+            capture_token_alpha = capture_token_alpha,
         )
 
 
@@ -840,6 +965,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
 
     def load(self, device: torch.Device, **kwargs):
+        self._apply_infer_params_expert_reduction()
         # CPU expert offload (see block_sparse_mlp_cpu.py): a whole-layer claim replaces the
         # GPU load entirely; a split registration shrinks the module to its GPU slice first
         if self.cpu_maybe_offload_load(device, **kwargs):
@@ -1101,13 +1227,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.per_expert_scale = None
         self.bcast_sel_bsz1 = None
         self.bcast_weights_bsz1 = None
+        self.num_experts_per_tok = self.num_experts_per_tok_orig
+        self.moe_norm_mode = "none"
+        self.moe_norm_alpha = 1.0
+        self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
+        self._loaded_k_cap = None
+        self._loaded_bszn_rows = None
         super().unload()
 
 
     def _bszn_cap(self) -> int:
         # Rows the scratch of the fused decode kernels is sized for: one slot per (row, pick), at most 256
-        # slots a launch
-        return min(MAX_BSZN, 256 // self.num_experts_per_tok)
+        # slots a launch (clamped to loaded scratch rows if num_experts_per_tok is changed in place)
+        cap = self._loaded_bszn_rows if self._loaded_bszn_rows is not None else 256
+        return min(MAX_BSZN, cap // self.num_experts_per_tok)
 
     def _bszn_max(self) -> int:
         # Rows that take the fused decode kernels
@@ -1131,14 +1264,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             _gate_t(cfg)
             if self.router_type == "dots":
                 self.bc.set_router(
-                    cfg.gate_tensor, _esb_h(cfg), cfg.routed_scaling_factor, cfg.gate_tensor_t,
+                    cfg.gate_tensor, _esb_h(cfg), cfg.effective_scaling_factor(), cfg.gate_tensor_t,
                     ROUTING_ACT_SIGMOID, cfg.gate_i8, cfg.gate_sb, 0, None,
+                    cfg.norm_k, 1.0,
                 )
             else:
                 self.bc.set_router(
                     cfg.gate_tensor,
                     cfg.router_bias if self.router_type == "std_bias" else None,
                     1.0, cfg.gate_tensor_t, 0, cfg.gate_i8, cfg.gate_sb, 1, cfg.per_expert_scale,
+                    cfg.norm_k, cfg.weight_scale,
                 )
         return ok
 
@@ -1186,7 +1321,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
-        bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
+        bszn_eligible = (
+            self.bc is not None
+            and bsz <= self._bszn_max()
+            and not params.get("activate_all_experts")
+        )
 
         # Routing
         if self.router_pre_norm:
@@ -1777,6 +1916,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Extra norm (Gemma4)
         if self.routed_post_norm:
             final_hidden_states = self.routed_post_norm.forward(final_hidden_states, params)
+            norm_mode = getattr(self, "moe_norm_mode", "none")
+            if norm_mode == "global" and self.moe_norm_alpha != 1.0:
+                final_hidden_states.mul_(self.moe_norm_alpha)
+            elif (
+                norm_mode == "token"
+                and self.routing_cfg is not None
+                and self.routing_cfg.last_token_alpha is not None
+            ):
+                final_hidden_states.mul_(
+                    self.routing_cfg.last_token_alpha.to(final_hidden_states.dtype).view(*eshape[:-1], 1)
+                )
+                self.routing_cfg.last_token_alpha = None
 
         # Shared experts
         if self.shared_experts and not bc_sh_exp:
@@ -1995,6 +2146,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 "activation_fn": self.activation_fn,
                 "num_experts": self.num_experts,
                 "num_experts_per_tok": self.num_experts_per_tok,
+                "num_experts_per_tok_orig": self.num_experts_per_tok_orig,
+                "moe_norm_mode": self.moe_norm_mode,
+                "moe_norm_alpha": self.moe_norm_alpha,
                 "interm_dtype": self.interm_dtype,
                 "interm_div": self.interm_div,
                 "router_type": self.router_type,

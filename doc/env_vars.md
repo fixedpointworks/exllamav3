@@ -799,6 +799,19 @@ more than 64 rows with the fp16-to-fp32 tensor-core GEMM (`ext.hgemm`) followed 
 fixed-order scalar kernel, which is bit-identical to batch size 1. Set to `0` to use the scalar
 kernel at every row count.
 
+### `EXL3_MOE_TOP_K` (default: `0`), `EXL3_MOE_NORM_MODE` (default: `none`), `EXL3_MOE_NORM_ALPHA` (default: `1.0`), `EXL3_DRAFT_MOE_TOP_K` (default: `0`)
+
+Test-time MoE expert reduction with training-free norm rescaling ("Watch Your Norms",
+arXiv:2612.13386). `EXL3_MOE_TOP_K` sets the active routed experts per token `r` (`1 <= r <= k`,
+`0` keeps the checkpoint's native `k`). `EXL3_MOE_NORM_MODE` selects the renormalization remedy:
+`none` (standard top-`r` renormalization), `token` (Eq. 4, normalize over the full training-time
+top-`k` probability mass while executing only the top-`r` experts; fused into the routing kernel
+with zero extra launches on CUDA routers without `routed_post_norm`, while Gemma4 post-norm and
+ROCm single-row fused paths incur a small extra op), or `global` (Eq. 3, rescale the routed MoE
+output by `EXL3_MOE_NORM_ALPHA > 0`, applied after `routed_post_norm` when present).
+`EXL3_DRAFT_MOE_TOP_K` controls draft / MTP MoE layers independently (`0` keeps native `k`, `-1`
+inherits trunk settings; optional `EXL3_DRAFT_MOE_NORM_MODE` and `EXL3_DRAFT_MOE_NORM_ALPHA`).
+
 ### `EXL3_MOE_FUSED_DET` (default: `1`), `EXL3_MOE_RECON_DET` (default: follows `EXL3_MOE_FUSED_DET`)
 
 Bit-reproducible MoE prefill. By default the fused MoE kernel adds each expert's weighted

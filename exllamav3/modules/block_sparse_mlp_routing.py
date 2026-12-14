@@ -94,6 +94,23 @@ class RoutingCFG:
     e_score_bias_f32: torch.Tensor | None = None      # grouped DS3 router: fp32 selection bias, lazy
     router_logits_f32_bsz1: torch.Tensor | None = None   # grouped DS3 router: single-row fp32 logits, lazy
     logits_dtype: torch.dtype = torch.half   # std routers: float = fp32 projection, top-k on unrounded logits
+    norm_k: int = 0                          # > num_experts_per_tok: normalize over top-norm_k (token alpha, Eq. 4)
+    weight_scale: float = 1.0                # scalar multiplier on routing weights (global alpha, Eq. 3)
+    orig_num_experts_per_tok: int = 0        # training-time k for post-norm token alpha
+    capture_token_alpha: bool = False        # compute per-token alpha for post-norm MoE (e.g. Gemma4)
+    last_token_alpha: torch.Tensor | None = None
+
+    def effective_scaling_factor(self) -> float:
+        return (self.routed_scaling_factor if self.routed_scaling_factor is not None else 1.0) * self.weight_scale
+
+
+def _compute_post_norm_token_alpha(cfg: RoutingCFG, router_logits: torch.Tensor, use_bias: bool) -> torch.Tensor:
+    scores = router_logits.float()
+    if use_bias and cfg.router_bias is not None:
+        scores = scores + cfg.router_bias.float()
+    top_k_vals = torch.topk(scores, cfg.orig_num_experts_per_tok, dim = -1).values
+    probs = torch.softmax(top_k_vals, dim = -1)
+    return probs[:, :cfg.num_experts_per_tok].sum(dim = -1, keepdim = True)
 
 
 def _gate_t(cfg):
@@ -126,7 +143,11 @@ def routing_std(bsz, cfg, y, params):
             None,
             cfg.gate_i8,
             cfg.gate_sb,
+            cfg.norm_k,
+            cfg.weight_scale,
         )
+        if cfg.capture_token_alpha:
+            cfg.last_token_alpha = _compute_post_norm_token_alpha(cfg, cfg.router_logits_bsz1, False)
         return cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
     else:
         activate_all_experts = params.get("activate_all_experts")
@@ -145,7 +166,8 @@ def routing_std(bsz, cfg, y, params):
             if _use_fast_f32(bsz, cfg, y, params):
                 ext.hgemm(y if y.is_contiguous() else y.contiguous(), cfg.gate_tensor, router_logits)
                 ext.routing_std_logits(
-                    router_logits, selected_experts, routing_weights, cfg.per_expert_scale, True, None
+                    router_logits, selected_experts, routing_weights, cfg.per_expert_scale, True, None,
+                    cfg.norm_k, cfg.weight_scale,
                 )
             else:
                 _gate_t(cfg)
@@ -160,7 +182,11 @@ def routing_std(bsz, cfg, y, params):
                     None,
                     cfg.gate_i8,
                     cfg.gate_sb,
+                    cfg.norm_k,
+                    cfg.weight_scale,
                 )
+            if cfg.capture_token_alpha:
+                cfg.last_token_alpha = _compute_post_norm_token_alpha(cfg, router_logits, False)
         return selected_experts, routing_weights
 
 
@@ -187,7 +213,8 @@ def routing_std_bias(bsz, cfg, y, params):
     if _use_fast_f32(bsz, cfg, y, params):
         ext.hgemm(y if y.is_contiguous() else y.contiguous(), cfg.gate_tensor, router_logits)
         ext.routing_std_logits(
-            router_logits, selected_experts, routing_weights, cfg.per_expert_scale, True, cfg.router_bias
+            router_logits, selected_experts, routing_weights, cfg.per_expert_scale, True, cfg.router_bias,
+            cfg.norm_k, cfg.weight_scale,
         )
     else:
         # Every batch size on the deterministic ext path (bias before top-k inside the kernel)
@@ -203,7 +230,11 @@ def routing_std_bias(bsz, cfg, y, params):
             cfg.router_bias,
             cfg.gate_i8,
             cfg.gate_sb,
+            cfg.norm_k,
+            cfg.weight_scale,
         )
+    if cfg.capture_token_alpha:
+        cfg.last_token_alpha = _compute_post_norm_token_alpha(cfg, router_logits, True)
     return selected_experts, routing_weights
 
 
@@ -234,7 +265,7 @@ def routing_ds3(bsz, cfg, y, params):
         _, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
     ext.routing_ds3_group(
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
-        cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,
+        cfg.effective_scaling_factor(), ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group, cfg.norm_k,
     )
     return selected_experts, routing_weights
 
@@ -281,6 +312,7 @@ def _routing_ds3_torch(bsz, cfg, y, params):
 
 
 def routing_dots(bsz, cfg, y, params):
+    eff_scale = cfg.effective_scaling_factor()
 
     if bsz == 1:
         _gate_t(cfg)
@@ -291,11 +323,12 @@ def routing_dots(bsz, cfg, y, params):
             _esb_h(cfg),
             cfg.selected_experts_bsz1,
             cfg.routing_weights_bsz1,
-            cfg.routed_scaling_factor,
+            eff_scale,
             cfg.gate_tensor_t,
             ROUTING_ACT_SIGMOID,
             cfg.gate_i8,
             cfg.gate_sb,
+            cfg.norm_k,
         )
         return cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
 
@@ -322,11 +355,12 @@ def routing_dots(bsz, cfg, y, params):
                 _esb_h(cfg),
                 selected_experts,
                 routing_weights,
-                cfg.routed_scaling_factor,
+                eff_scale,
                 cfg.gate_tensor_t,
                 ROUTING_ACT_SIGMOID,
                 cfg.gate_i8,
                 cfg.gate_sb,
+                cfg.norm_k,
             )
         return selected_experts, routing_weights
 
@@ -373,11 +407,13 @@ def _routing_sqrtsp_vl(cfg, y, vl, hash_sel):
     _gate_t(cfg)
     vl_col = vl.unsqueeze(-1)
 
+    eff_scale = cfg.effective_scaling_factor()
+
     def topk_with(bias_h):
         logits, sel, w = _routing_buffers(cfg, bsz, y.device)
         ext.routing_ds3_nogroup(
-            y, cfg.gate_tensor, logits, bias_h, sel, w, cfg.routed_scaling_factor,
-            cfg.gate_tensor_t, ROUTING_ACT_SQRTSP, cfg.gate_i8, cfg.gate_sb,
+            y, cfg.gate_tensor, logits, bias_h, sel, w, eff_scale,
+            cfg.gate_tensor_t, ROUTING_ACT_SQRTSP, cfg.gate_i8, cfg.gate_sb, cfg.norm_k,
         )
         return sel.clone(), w.clone()
 
@@ -428,11 +464,12 @@ def routing_sqrtsp(bsz, cfg, y, params):
         _esb_h(cfg),
         selected_experts,
         routing_weights,
-        cfg.routed_scaling_factor,
+        cfg.effective_scaling_factor(),
         cfg.gate_tensor_t,
         ROUTING_ACT_SQRTSP,
         cfg.gate_i8,
         cfg.gate_sb,
+        cfg.norm_k,
     )
     return selected_experts, routing_weights
 

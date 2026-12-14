@@ -129,10 +129,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("pre_scale") = 1.0f, py::arg("softcap") = 0.0f, py::arg("post_scale") = 1.0f,
           py::arg("w_scale") = py::none());
 
-    m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup");
-    m.def("routing_ds3_group", &routing_ds3_group, "routing_ds3_group");
+    m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup",
+          py::arg("hidden"), py::arg("gate"), py::arg("scores"), py::arg("bias"),
+          py::arg("topk_indices"), py::arg("topk_weights"), py::arg("scaling_factor"),
+          py::arg("gate_t"), py::arg("act_fn"), py::arg("gate_i8"), py::arg("gate_sb"),
+          py::arg("norm_k") = 0);
+    m.def("routing_ds3_group", &routing_ds3_group, "routing_ds3_group",
+          py::arg("scores"), py::arg("bias"), py::arg("topk_indices"), py::arg("topk_weights"),
+          py::arg("scaling_factor"), py::arg("act_fn"), py::arg("n_group"), py::arg("topk_group"),
+          py::arg("norm_k") = 0);
     m.def("routing_gemv_f32", &routing_gemv_f32, "routing_gemv_f32");
-    m.def("routing_ds3_nogroup_logits", &routing_ds3_nogroup_logits, "routing_ds3_nogroup_logits");
+    m.def("routing_ds3_nogroup_logits", &routing_ds3_nogroup_logits, "routing_ds3_nogroup_logits",
+          py::arg("scores"), py::arg("bias"), py::arg("topk_indices"), py::arg("topk_weights"),
+          py::arg("scaling_factor"), py::arg("use_topk"), py::arg("act_fn"),
+          py::arg("norm_k") = 0);
     m.def("routing_sel_norm", &routing_sel_norm, "routing_sel_norm");
     m.def("moe_split_map", &moe_split_map, "moe_split_map");
     m.def("moe_split_issue", &moe_split_issue, "moe_split_issue");
@@ -173,14 +183,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("t_i8"), py::arg("t_s"), py::arg("post"), py::arg("mixed"),
           py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
     m.def("gr_mix_tiled_slices", &gr_mix_tiled_slices, "gr_mix_tiled_slices");
-    m.def("routing_std", &routing_std, "routing_std");
+    m.def("routing_std", &routing_std, "routing_std",
+          py::arg("hidden"), py::arg("gate"), py::arg("scores"), py::arg("topk_indices"),
+          py::arg("topk_weights"), py::arg("per_expert_scale"), py::arg("gate_t"),
+          py::arg("bias"), py::arg("gate_i8"), py::arg("gate_sb"),
+          py::arg("norm_k") = 0, py::arg("weight_scale") = 1.0f);
     m.def("routing_gemm_det", &routing_gemm_det, "routing_gemm_det");
     m.def("det_quant_weight", &det_quant_weight, "det_quant_weight");
     m.def("det_quant_upx", &det_quant_upx, "det_quant_upx");
     m.def("det_math_test", &det_math_test, "det_math_test");
     m.def("routing_std_logits", &routing_std_logits, "routing_std_logits",
           py::arg("scores"), py::arg("topk_indices"), py::arg("topk_weights"),
-          py::arg("per_expert_scale"), py::arg("use_topk"), py::arg("bias") = c10::nullopt);
+          py::arg("per_expert_scale"), py::arg("use_topk"), py::arg("bias") = c10::nullopt,
+          py::arg("norm_k") = 0, py::arg("weight_scale") = 1.0f);
 
     m.def("had_paley", &had_paley, "had_paley");
     m.def("had_paley2", &had_paley2, "had_paley2");
