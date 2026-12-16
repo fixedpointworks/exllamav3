@@ -399,3 +399,72 @@ def test_mtp_refill_preserves_compact_rows_across_rewind_and_mixed_acceptance():
     assert torch.equal(jobs[2].mtp_last_hidden, hidden[1:3, 1:2])
     assert torch.equal(jobs[4].mtp_last_hidden, hidden[4:5, :1])
     assert torch.equal(jobs[5].mtp_last_aux[0], ids[5:6, 3:4])
+
+
+def test_text_prefix_branches_isolate_pages_states_and_cache_salts():
+    from exllamav3.generator.qwen4_prefix import reuse_prefix
+    from exllamav3.modules.gated_delta_net import GDNLayerState
+    from exllamav3.modules.ple import PLELayerState
+
+    module = SimpleNamespace(fdim_qkv = 4, conv_kernel_size = 4, num_v_heads = 1, k_head_dim = 2,
+                             v_head_dim = 2, conv_state_len = 4, hc_mult = 1, hidden_size = 2,
+                             ple_embedding = SimpleNamespace(context_len = 3, eos_token_id = 0))
+    gdn = GDNLayerState(module, 4, 2, 0)
+    ple = PLELayerState(module, 4, 2, 0)
+    gdn.alloc("cpu")
+    ple.alloc("cpu")
+    kv = torch.zeros(4, PAGE_SIZE)
+    pooled = torch.zeros(4, PAGE_SIZE // 4)
+    draft = torch.zeros_like(kv)
+    cache = SimpleNamespace(get_all_tensors = lambda: [kv, pooled], pages_rewritten = lambda page: None,
+                            get_all_recurrent_layers = lambda: {0: gdn, 1: ple})
+    draft_cache = SimpleNamespace(get_all_tensors = lambda: [draft], pages_rewritten = lambda page: None)
+    g = SimpleNamespace(cache = cache, draft_cache = draft_cache, pagetable = SimpleNamespace(qwen4_prefix = None),
+                        model = SimpleNamespace(config = SimpleNamespace(indexer_compress_ratio = 4)))
+
+    def branch(page):
+        job = make_plan_job(0, 220, [page])
+        seq = job.sequences[0]
+        seq.allocated_pages[0].ref_count = 1
+        seq.salt_hash = b"a"
+        seq.sequence_ids._t[0, 175] = page
+        job.cached_tokens = 0
+        state = job.recurrent_state.target
+        state.slot = 3 - page
+        state.base_row = lambda: 2 * state.slot + 1
+        job.finish_prefill_chunk = lambda s, e, rl, results: setattr(seq, "kv_position", e)
+        return job, 0, 220, False
+
+    def forward(items, results):
+        (job, start, end, _), = items
+        assert (start, end) == (0, 172)
+        job.finish_prefill_chunk(start, end, False, results)
+        job.sequences[0].mtp_carry_hidden = torch.ones(1, 1, 2)
+        kv[0, :end] = 1
+        pooled[0, :end // 4] = 2
+        draft[0, :end] = 3
+        gdn.recurrent_state[7] = 4
+        gdn.conv_state[3, :, :4] = 5
+        ple.conv_state[3, :, :4] = 6
+        ple.id_state[3, :3] = 7
+
+    g._run_prefill_batch = forward
+    branches = [branch(i) for i in range(4)]
+    assert [s for _, s, _, _ in reuse_prefix(g, branches, [])] == [172] * 4
+    assert [j.cached_tokens for j, *_ in branches] == [0, 172, 172, 172]
+    for j, *_ in branches:
+        j.sequences[0].mtp_carry_hidden.zero_()
+    for t in [kv, pooled, draft, gdn.recurrent_state, gdn.conv_state, ple.conv_state, ple.id_state]:
+        t.zero_()
+
+    next_batch = [branch(i) for i in range(4)]
+    next_batch[0][0].sequences[0].salt_hash = b"b"
+    next_batch[1][0].sequences[0].sequence_ids._t[0, 171] += 1
+    next_batch[2][0].sequences[0].allocated_pages[0].ref_count = 2
+    assert [s for _, s, _, _ in reuse_prefix(g, next_batch, [])] == [0, 0, 0, 172]
+    hit = next_batch[3][0]
+    assert hit.recurrent_state.target.position == 172 and hit.sequences[0].mtp_carry_hidden.eq(1).all()
+    assert kv.sum() == 172 and pooled.sum() == 86 and draft.sum() == 516
+    assert gdn.recurrent_state[1].eq(4).all() and gdn.recurrent_state[0].eq(0).all()
+    assert gdn.conv_state[0, :, :4].eq(5).all() and ple.conv_state[0, :, :4].eq(6).all()
+    assert ple.id_state[0].tolist() == [7, 7, 7, 0, 0]

@@ -1004,6 +1004,7 @@ class Generator:
             self.cpu_page_cache.close()
             self.cpu_page_cache = None
             self.pagetable.cpu_tier = None
+        self.pagetable.qwen4_prefix = None
         self.sample_pinned = None
         self.staging_buffers = {}
         self.stage_arenas = {}
@@ -1984,6 +1985,9 @@ class Generator:
         for job, _, _, _ in batch_items:
             if job.time_first_prefill is None:
                 job.time_first_prefill = now
+        if self._batch_mtp and not self.draft_recurrent:
+            from .qwen4_prefix import reuse_prefix
+            batch_items = reuse_prefix(self, batch_items, results)
         seqs = [job.sequences[0] for job, _, _, _ in batch_items]
         starts = [start for _, start, _, _ in batch_items]
         offsets_list = [0]

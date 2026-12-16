@@ -419,6 +419,7 @@ class PageTable:
         """
         Reset the page table.
         """
+        self.qwen4_prefix = None
         self.referenced_pages = {}
         self.unreferenced_pages = {}
         self.all_pages = []
