@@ -1,4 +1,4 @@
-"""One sub-page text checkpoint for packed Qwen4 MTP prefill."""
+"""Shared visual pages and a sub-page text checkpoint for Qwen4 MTP prefill."""
 
 import os
 
@@ -17,6 +17,10 @@ def _views(generator, job, length):
             # Pooled keys have one row per complete QSA block.
             yield plane[page, :length * plane.shape[1] // PAGE_SIZE]
 
+    yield from _state_views(generator, job)
+
+
+def _state_views(generator, job):
     state = job.recurrent_state.target
     for layer in generator.cache.get_all_recurrent_layers().values():
         if isinstance(layer, GDNLayerState):
@@ -26,6 +30,78 @@ def _views(generator, job, length):
             assert isinstance(layer, PLELayerState)
             yield layer.conv_state[state.slot, :, :layer.win]
             yield layer.id_state[state.slot, :layer.ctx]
+
+
+def plan_visual_prefill(plans):
+    """Keep peers sharing their first writable visual page out of unrelated batches."""
+    buckets = {}
+    for plan in plans:
+        job, start, end, *_ = plan
+        if start % PAGE_SIZE or job.alt_rope_freqs is None or len(job.embeddings) != 1:
+            continue
+        seq = job.sequences[0]
+        if seq.mm_first_page is None:
+            continue
+        page = max(start // PAGE_SIZE, seq.mm_first_page)
+        if page < min(end // PAGE_SIZE, seq.max_cached_pages):
+            key = (start, id(job.embeddings[0]), id(seq.allocated_pages[page]))
+            buckets.setdefault(key, []).append(plan)
+
+    reserved = set()
+    for peers in buckets.values():
+        if len(peers) < 2:
+            continue
+        group, end = _visual_prefix(peers)
+        if len(group) < 2:
+            continue
+        if group[0] is plans[0][0]:
+            return group, end, plans
+        reserved.update(id(job) for job in group)
+    if reserved:
+        plans = [plan for plan in plans if id(plan[0]) not in reserved]
+    return [], 0, plans
+
+
+def _visual_prefix(plans):
+    lead, start, end, *_ = plans[0]
+    seq = lead.sequences[0]
+    group = [lead]
+    limit = min(end // PAGE_SIZE, seq.max_cached_pages)
+    for job, _, stop, *_ in plans[1:]:
+        other = job.sequences[0]
+        if other.salt_hash != seq.salt_hash:
+            continue
+        pages = min(limit, stop // PAGE_SIZE, other.max_cached_pages)
+        for i in range(pages):
+            if seq.allocated_pages[i] is not other.allocated_pages[i]:
+                pages = i
+                break
+        n = pages * PAGE_SIZE
+        if n <= start or pages <= seq.mm_first_page:
+            continue
+        if not torch.equal(seq.sequence_ids.torch_slice(0, n), other.sequence_ids.torch_slice(0, n)):
+            continue
+        if not torch.equal(lead.alt_rope_freqs[..., :n, :], job.alt_rope_freqs[..., :n, :]):
+            continue
+        limit = pages
+        group.append(job)
+    return group, limit * PAGE_SIZE
+
+
+def branch_visual_prefix(generator, group, start, end, results):
+    lead = group[0]
+    generator._run_prefill_batch([(lead, start, end, True)], results)
+    # KV is already shared by the page table. Only the recurrent slots and MTP carry are private.
+    source = list(_state_views(generator, lead))
+    for job in group[1:]:
+        for dst, src in zip(_state_views(generator, job), source, strict = True):
+            dst.copy_(src)
+        job.recurrent_state.target.position = end
+        job.sequences[0].mtp_carry_hidden = lead.sequences[0].mtp_carry_hidden.clone()
+        job.time_first_prefill = job.time_first_prefill or lead.time_first_prefill
+        job.cached_pages += (end - start) // PAGE_SIZE
+        job.last_recurrent_checkpoint_pos = end
+        job.finish_prefill_chunk(start, end, False, results)
 
 
 class Qwen4Prefix:

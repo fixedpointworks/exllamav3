@@ -468,3 +468,118 @@ def test_text_prefix_branches_isolate_pages_states_and_cache_salts():
     assert gdn.recurrent_state[1].eq(4).all() and gdn.recurrent_state[0].eq(0).all()
     assert gdn.conv_state[0, :, :4].eq(5).all() and ple.conv_state[0, :, :4].eq(6).all()
     assert ple.id_state[0].tolist() == [7, 7, 7, 0, 0]
+
+
+def test_visual_prefix_shares_only_matching_pages_and_preserves_private_mtp_state():
+    from exllamav3.modules.ple import PLELayerState
+
+    module = SimpleNamespace(conv_state_len = 4, hc_mult = 1, hidden_size = 2,
+                             ple_embedding = SimpleNamespace(context_len = 3, eos_token_id = 0))
+    ple = PLELayerState(module, 8, 2, 0)
+    ple.alloc("cpu")
+    g = Generator.__new__(Generator)
+    g._batch_mtp = True
+    g.draft_recurrent = False
+    g.cache = SimpleNamespace(get_all_recurrent_layers = lambda: {0: ple})
+    image = object()
+    shared = SimpleNamespace(page_index = 0)
+
+    def make_branch(slot):
+        job = make_plan_job(0, 2 * PAGE_SIZE + 10, [0, slot + 1, slot + 10], mrope = True)
+        job.embeddings = [image]
+        job.cached_pages = 0
+        job.recurrent_state.target.slot = slot
+        seq = job.sequences[0]
+        seq.allocated_pages[0] = shared
+        seq.mm_first_page = 0
+        seq.salt_hash = b"a"
+        seq.max_cached_pages = 2
+        seq.sequence_ids._t[0, PAGE_SIZE] = slot
+        return job
+
+    jobs = [make_branch(i) for i in range(7)]
+    jobs[2].sequences[0].salt_hash = b"b"
+    jobs[3].alt_rope_freqs[0, 10, 0] += 1
+    jobs[4].embeddings = [object()]
+    jobs[5].sequences[0].sequence_ids._t[0, 20] += 1
+    jobs[6].sequences[0].allocated_pages[0] = SimpleNamespace(page_index = 11)
+    calls = []
+
+    def forward(items, results):
+        (lead, start, end, checkpoint), = items
+        calls.append((lead is jobs[0], start, end, checkpoint))
+        lead.sequences[0].mtp_carry_hidden = torch.ones(1, 1, 2)
+        lead.time_first_prefill = 1
+        ple.id_state[0, :3] = 7
+        ple.conv_state[0, :, :ple.win] = 5
+
+    g._run_prefill_batch = forward
+    g._iterate_prefill_batches(jobs, [], chunk_size = None, budget = 1024, one_batch = True)
+    assert calls == [(True, 0, PAGE_SIZE, True)]
+    assert [j.cached_pages for j in jobs] == [0, 1, 0, 0, 0, 0, 0]
+    assert jobs[1]._finished == [(0, PAGE_SIZE, False)]
+    assert jobs[1].recurrent_state.target.position == PAGE_SIZE
+    jobs[0].sequences[0].mtp_carry_hidden.zero_()
+    ple.id_state[0].zero_()
+    assert jobs[1].sequences[0].mtp_carry_hidden.eq(1).all()
+    assert ple.id_state[1, :3].eq(7).all() and ple.conv_state[1, :, :ple.win].eq(5).all()
+
+
+@pytest.mark.parametrize("text_first", [True, False])
+def test_visual_peers_stay_together_and_yield_between_chunks(text_first):
+    from exllamav3.generator.job import Job
+
+    g = Generator.__new__(Generator)
+    g.max_batch_size = 4
+    g.max_chunk_size = 2 * PAGE_SIZE
+    g._batch_mtp = g._packed_prefill_ok = g._can_mix_mrope = True
+    g.draft_recurrent = False
+    g.cache = SimpleNamespace(get_all_recurrent_layers = lambda: {})
+    g.pagetable = SimpleNamespace(qwen4_prefix = None)
+    g.recurrent_cache = None
+    image = SimpleNamespace(first_index = 10000, mm_length = 3 * PAGE_SIZE)
+    pages = [SimpleNamespace(page_index = i) for i in range(3)]
+
+    def visual(tail_page):
+        job = make_plan_job(0, 3 * PAGE_SIZE + 10, [0, 1, 2, tail_page], mrope = True)
+        job.generator = g
+        job.embeddings = [image]
+        job.cached_pages = 0
+        job._reuse_text_prefix = lambda seq: None
+        job.plan_prefill_chunk = Job.plan_prefill_chunk.__get__(job)
+        seq = job.sequences[0]
+        seq.allocated_pages[:3] = pages
+        seq.mm_first_page = 0
+        seq.max_cached_pages = 3
+        seq.salt_hash = None
+        seq.prefill_complete = False
+
+        def finish(start, end, checkpoint, results):
+            seq.kv_position = job.recurrent_state.position = end
+            seq.mtp_carry_hidden = torch.ones(1)
+
+        job.recurrent_state.position = 0
+        job.finish_prefill_chunk = finish
+        return job
+
+    a, b = visual(3), visual(4)
+    text = make_plan_job(0, 100, [5])
+    calls = []
+
+    def forward(items, results):
+        calls.append([(start, end) for _, start, end, _ in items])
+        for job, start, end, checkpoint in items:
+            job.finish_prefill_chunk(start, end, checkpoint, results)
+
+    g._run_prefill_batch = g._run_packed_prefill_batch = forward
+    g.active_jobs = [a, b]
+    g._iterate_prefill_batches(g.active_jobs, [], None, g.max_chunk_size, False)
+    assert calls == [[(0, 2 * PAGE_SIZE)]]
+    assert a.sequences[0].kv_position == b.sequences[0].kv_position == 2 * PAGE_SIZE
+
+    g.active_jobs = [text, a, b] if text_first else [a, b, text]
+    g._iterate_prefill_batches(g.active_jobs, [], None, g.max_chunk_size, False)
+    assert calls[1] == [(2 * PAGE_SIZE, 3 * PAGE_SIZE)]
+    assert b.cached_pages == 3
+    assert all(j.sequences[0].kv_position == len(j.sequences[0].sequence_ids) - 1 for j in (a, b))
+    assert bool(text._finished)

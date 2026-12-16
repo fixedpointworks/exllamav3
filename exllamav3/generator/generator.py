@@ -2255,6 +2255,25 @@ class Generator:
             lead_mrope = lead_job.alt_rope_freqs is not None
             lead_rs = lead_job.recurrent_state is not None and lead_job.recurrent_state.target is not None
 
+            if self._batch_mtp and not self.draft_recurrent and lead_rs and len(plans) > 1:
+                from .qwen4_prefix import plan_visual_prefill, branch_visual_prefix
+                shared, end, plans = plan_visual_prefill(plans)
+                if shared:
+                    try:
+                        branch_visual_prefix(self, shared, lead_s, end, results)
+                    except Exception as e:
+                        for job in shared:
+                            self.reap_failed_job(job, e, results)
+                    if one_batch:
+                        break
+                    # Only replan suffixes that fit in this round's original chunk.
+                    shared_ids = {id(j) for j in shared}
+                    remaining = [
+                        j for j, _, stop, *_ in plans
+                        if j in self.active_jobs and (id(j) not in shared_ids or stop == len(j.sequences[0].sequence_ids) - 1)
+                    ]
+                    continue
+
             def _write_pages(job, start: int, end: int) -> set[int]:
                 pages = getattr(job.sequences[0], "allocated_pages", None)
                 if not pages or end <= start:
