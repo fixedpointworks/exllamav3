@@ -23,7 +23,7 @@ from .job import Job
 from .pagetable import prev_ids
 from .filter import Filter, LLGuidanceFilter
 from concurrent.futures import ThreadPoolExecutor
-from .sampler import Sampler
+from .sampler import ComboSampler, Sampler
 from .visualizer import CacheVisualizer
 import time
 from ..util.device_copy import host_to_device, to_device
@@ -2516,6 +2516,52 @@ class Generator:
             })
 
 
+    def _sample_draft_batch(self, jobs, logits, masks, pinned):
+        """Sample independent MTP positions together, preserving each job's serial RNG stream."""
+        key = None
+        for job in jobs:
+            sampler = job.sampler
+            if (type(sampler) is not ComboSampler or not sampler.fused_only
+                    or not job._nan_checked or job.forced_ids is not None or job.checkpoint is not None
+                    or job.new_tokens < max(0, job.min_new_tokens) or job.return_probs or job.return_top_tokens
+                    or (id(job) not in masks and (job.filters or job.device_logit_mask is not None))):
+                return None
+            params = sampler.steps[0].batch_key()
+            if key is not None and key != params:
+                return None
+            key = params
+
+        rows, width, _ = logits.shape
+        seeds = self._staging("sample_seeds", rows * width)
+        draws = seeds.numpy().view("uint32")
+        pieces = []
+        staged_jobs = {}
+        for r, job in enumerate(jobs):
+            mask = masks.get(id(job))
+            count = width if mask is None else min(width, mask.shape[0])
+            if mask is not None:
+                pieces.append(mask[:count])
+                # Unreachable positions need a valid mask but must not advance the RNG.
+                if count < width:
+                    pieces.append(mask[:1].expand(width - count, -1))
+            elif masks:
+                pieces.append(logits.new_full((width, self.padded_vocab_size // 32), -1, dtype = torch.int32))
+
+            rng_state = job.rng.getstate()
+            staged = []
+            for i in range(count):
+                draws[r * width + i] = job.rng.randint(0, (1 << 32) - 1)
+                staged.append(((pinned[r:r + 1, i:i + 1], None, None, None), False))
+            staged_jobs[id(job)] = (staged, rng_state)
+
+        tokens = jobs[0].sampler.forward(
+            logits, rand_u32 = seeds.to(logits.device, non_blocking = True), tokenizer = self.tokenizer,
+            logit_mask = torch.cat(pieces) if pieces else None,
+        )
+        pinned.copy_(tokens, non_blocking = True)
+        return staged_jobs
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
 
         # Get shape of active batch
@@ -2731,10 +2777,6 @@ class Generator:
                 job.logit_masks.clear()
             raise
 
-        # TODO: Batch sampling
-        # Pass to jobs to sample
-        # Sampling is still job-by-job. Each accepted token updates job state, may emit a stream result, may finish
-        # the job, or may request requeueing once the configured per-job token budget is reached.
         completed_jobs = []
         requeuing_jobs = []
         accepted_lengths = []
@@ -2837,7 +2879,6 @@ class Generator:
             # then pays one synchronize instead of one per job, and the per-job walk below is host-only. A
             # per-job synchronize would drain the GPU sixty times a round at large batch sizes, with the host's
             # bookkeeping for each job falling into the drained gap
-            staged_jobs = {}
             full_window = drops is not None and draft_tokens.device.type == "cpu"
             pinned_w = getattr(self, "draft_sample_pinned", None)
             if pinned_w is None or pinned_w.shape[0] < batch_size or pinned_w.shape[1] < W:
@@ -2847,8 +2888,19 @@ class Generator:
                 if bool(torch.isfinite(batch_logits).all()):
                     for job in batch_jobs:
                         job._nan_checked = True
+            # A strided destination can turn the async readback into a blocking copy.
+            pinned_w = pinned_w.view(-1)[:batch_size * W].view(batch_size, W)
+            staged_jobs = None
+            if full_window and not _NO_BATCH_READBACK and batch_logits.is_cuda and batch_logits.is_contiguous():
+                staged_jobs = self._sample_draft_batch(batch_jobs, batch_logits, spec_llg_masks, pinned_w)
+            if staged_jobs is not None:
+                full_window = all(len(staged) == W for staged, _ in staged_jobs.values())
+                remaining = ()
+            else:
+                staged_jobs = {}
+                remaining = zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])
             row = 0
-            for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+            for job, a, b in remaining:
                 if a == b: continue
                 r = row
                 row += 1

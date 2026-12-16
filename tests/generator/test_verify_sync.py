@@ -11,6 +11,8 @@ import torch
 
 import exllamav3.generator.generator as gen_mod
 from exllamav3.generator.generator import Generator
+from exllamav3.generator.job import Job
+from exllamav3.generator.sampler import ComboSampler
 
 
 def _record(monkeypatch):
@@ -31,6 +33,40 @@ def test_verify_sync_ticks_before_the_wait(monkeypatch, device, mtp):
         assert calls == [("hot", False, False), "tick", ("hot", False, True)]
     else:
         assert calls == ["tick"]
+
+
+def test_draft_batch_only_draws_seeds_for_reachable_positions(device):
+    g = Generator.__new__(Generator)
+    g.staging_buffers = {}
+    g.padded_vocab_size = 32
+    g.tokenizer = SimpleNamespace(actual_vocab_size = 30)
+    jobs = [Job(torch.tensor([[1]]), sampler = ComboSampler(top_k = k), seed = k) for k in (5, 6)]
+    for job in jobs:
+        job._nan_checked = True
+        job.generator = g
+    logits = torch.zeros(2, 3, 32, device = device)
+    masks = {id(jobs[0]): torch.tensor([[4], [8]], device = device, dtype = torch.int32)}
+    pinned = torch.empty(2, 3, dtype = torch.long, pin_memory = True)
+    initial = [job.rng.getstate() for job in jobs]
+    assert g._sample_draft_batch(jobs, logits, masks, pinned) is None
+    assert [job.rng.getstate() for job in jobs] == initial
+
+    jobs[1].sampler = ComboSampler(top_k = 5)
+    staged = g._sample_draft_batch(jobs, logits, masks, pinned)
+    torch.cuda.synchronize(device)
+    assert pinned[0, :2].tolist() == [2, 3]
+    for r, job in enumerate(jobs):
+        samples, state = staged[id(job)]
+        assert state == initial[r]
+        assert len(samples) == (2 if r == 0 else 3)
+        after = job.rng.getstate()
+        job.rng.setstate(state)
+        for i, (sample, _) in enumerate(samples):
+            if r == 0:
+                job.device_logit_mask = masks[id(job)][i:i + 1]
+            expected = job.receive_logits(logits[r:r + 1, i:i + 1])[0]
+            assert sample[0].item() == expected.item()
+        assert job.rng.getstate() == after
 
 
 class _Reached(Exception):

@@ -410,7 +410,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gumbel_noise_f16", &gumbel_noise_f16, "gumbel_noise_f16");
     m.def("gumbel_noise_f32", &gumbel_noise_f32, "gumbel_noise_f32");
     m.def("gumbel_noise_log", &gumbel_noise_log, "gumbel_noise_log");
-    m.def("fused_sampler", &fused_sampler, "fused_sampler");
+    m.def("fused_sampler", &fused_sampler,
+        py::arg("logits"), py::arg("logit_mask"), py::arg("logit_bitmask"), py::arg("out"),
+        py::arg("workspace"), py::arg("size"), py::arg("inv_temp"), py::arg("minp_log"),
+        py::arg("random"), py::arg("mode"), py::arg("filters"), py::arg("top_k"), py::arg("top_p"),
+        py::arg("inv_temp_filter"), py::arg("histogram"), py::arg("row_seeds") = py::none());
     m.def("apply_logit_bitmask", &apply_logit_bitmask, "apply_logit_bitmask");
     m.attr("FUSED_SAMPLER_MAX_BLOCKS") = FUSED_SAMPLER_MAX_BLOCKS;
     m.attr("FUSED_SAMPLER_HIST_STRIDE") = FUSED_SAMPLER_HIST_STRIDE;

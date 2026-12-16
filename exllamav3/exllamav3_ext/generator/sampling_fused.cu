@@ -714,7 +714,8 @@ void fs_partial_argmax_kernel
     const float minp_log,
     const int filters,
     const float inv_temp_filter,
-    const uint32_t random
+    const uint32_t random,
+    const uint32_t* __restrict__ seeds
 )
 {
     int row = blockIdx.y;
@@ -780,11 +781,10 @@ void fs_partial_argmax_kernel
                 }
                 if ((unsigned int) b == fs3_pb && (unsigned int) s == fs3_ps) bias = fs3_pbias;
             }
-            // Same noise stream as the gumbel_noise_* kernels: Philox keyed on (random, flat
-            // index over the batch), independent per element, so skipped elements don't shift
-            // anyone else's noise
+            // Per-row seeds reproduce independent single-row calls. A shared seed keeps
+            // the flat batch index used by the gumbel_noise_* kernels.
             curandStatePhilox4_32_10_t rng;
-            curand_init(random, (uint64_t) row * dim + i, 0, &rng);
+            curand_init(seeds ? seeds[row] : random, seeds ? i : (uint64_t) row * dim + i, 0, &rng);
             v = x * inv_temp + fs_gumbel(curand_uniform(&rng)) + bias;
         }
         fs_amax_first(best, v, i);
@@ -848,7 +848,8 @@ void fused_sampler
     float top_p,                                // mode 3
     float inv_temp_filter,                      // mode 3: 1 / T for filters computed on the
                                                 // tempered distribution, 1 otherwise
-    const c10::optional<at::Tensor>& histogram  // mode 3: >= bsz * FUSED_SAMPLER_HIST_STRIDE, u8
+    const c10::optional<at::Tensor>& histogram,  // mode 3: >= bsz * FUSED_SAMPLER_HIST_STRIDE, u8
+    const c10::optional<at::Tensor>& row_seeds
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(logits.device());
@@ -865,6 +866,16 @@ void fused_sampler
     TORCH_CHECK(size > 0, "fused_sampler: sampling over an empty vocabulary (size bound 0)");
     TORCH_CHECK(size <= dim, "fused_sampler: invalid size bound");
     TORCH_CHECK(out.numel() == bsz, "fused_sampler: out must have bsz elements");
+
+    const uint32_t* seeds = nullptr;
+    if (row_seeds.has_value())
+    {
+        const auto& s = row_seeds.value();
+        TORCH_CHECK_DTYPE(s, kInt);
+        TORCH_CHECK(s.device() == logits.device() && s.is_contiguous() && s.numel() == bsz,
+                    "fused_sampler: expected one contiguous seed per row on the logits device");
+        seeds = (const uint32_t*) s.data_ptr();
+    }
 
     const half* mask_ptr = nullptr;
     bool mask_per_row = false;
@@ -926,7 +937,7 @@ void fused_sampler
 
     #define FS_ARGS(T) \
         (const T*) logits.data_ptr(), mask_ptr, bits_ptr, ws_max, ws_vi, hist_ptr, dim, size, num_blocks, \
-        mask_per_row, bits_words, inv_temp, minp_log, filters, inv_temp_filter, random
+        mask_per_row, bits_words, inv_temp, minp_log, filters, inv_temp_filter, random, seeds
 
     if (mode >= 2)
     {

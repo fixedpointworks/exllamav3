@@ -3,7 +3,7 @@ Contracts of fused_sampler and apply_logit_bitmask (generator/sampling_fused.cu)
 the sampling steps they replace and the Philox reference noise of testlib.sampling.
 
 fused_sampler(logits (bsz, dim) half/float, logit_mask, logit_bitmask, out (bsz, 1) long, workspace, size,
-inv_temp, minp_log, seed, mode, filters, top_k, top_p, inv_temp_filter, histogram) writes one token per row:
+inv_temp, minp_log, seed, mode, filters, top_k, top_p, inv_temp_filter, histogram, row_seeds=None) writes one token per row:
 
     x_i  = logits[i] (+ half mask[i] in fp32 | -inf where the bitmask bit is clear); i >= size never chosen
     mode 0: first index of max x_i
@@ -46,6 +46,7 @@ U_TIGHT = 1.0 - 1e-6
 def run_fused(
     logits, mode, *, size = None, mask = None, bits = None, inv_temp = 1.0, minp_log = 0.0, seed = 0,
     filters = 0, top_k = 0, top_p = 1.0, inv_temp_filter = 1.0, workspace = None, histogram = None, out = None,
+    row_seeds = None,
 ):
     bsz, dim = logits.shape
     dev = logits.device
@@ -57,7 +58,7 @@ def run_fused(
         out = torch.full((bsz, 1), -1, dtype = torch.long, device = dev)
     ext.fused_sampler(
         logits, mask, bits, out, workspace, size or dim, inv_temp, minp_log, seed, mode, filters, top_k, top_p,
-        inv_temp_filter, histogram,
+        inv_temp_filter, histogram, row_seeds,
     )
     return out
 
@@ -229,6 +230,25 @@ def test_fused_greedy(bsz, dim, dtype, device):
     logits = torch.randn(bsz, dim, generator = torch.Generator().manual_seed(dim)).to(dtype).to(device)
     out = run_fused(logits, 0)
     assert out.view(-1).tolist() == expected_tokens(logits, 0, 0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("dtype", [torch.half, torch.float])
+def test_fused_row_seeds_match_independent_calls(device, dtype):
+    seeds = [0, 2**32 - 1, 42, 2**31, 42]
+    row_seeds = torch.tensor(seeds, device = device).int()
+    logits = torch.zeros(len(seeds), 4096, device = device, dtype = dtype)
+    bits = torch.full((len(seeds), 128), -1, dtype = torch.int32, device = device)
+    bits[1, :100] = 0
+    opts = dict(mode = 3, filters = F_TOPK | F_TOPP, top_k = 20, top_p = 0.8)
+    expected = torch.cat([
+        run_fused(logits[i:i + 1], bits = bits[i:i + 1], seed = seed, **opts)
+        for i, seed in enumerate(seeds)
+    ])
+    actual = run_fused(logits, bits = bits, row_seeds = row_seeds, **opts)
+    assert torch.equal(actual, expected)
+    with pytest.raises(RuntimeError, match = "one contiguous seed per row"):
+        run_fused(logits, row_seeds = row_seeds[:-1], **opts)
 
 
 @torch.inference_mode()

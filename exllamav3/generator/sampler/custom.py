@@ -36,7 +36,7 @@ def conditional(condition, a, b):
 
 @dataclass
 class SamplingState:
-    rand_u32: int
+    rand_u32: int | torch.Tensor
     bsz: int
     dim: int
     in_logits: torch.Tensor | None = None
@@ -223,6 +223,9 @@ class SS_Fused(SS_Base):
         self.workspaces = {}
         self.histograms = {}
 
+    def batch_key(self):
+        return (self.mode, self.inv_temp, self.minp_log, self.filters, self.top_k, self.top_p, self.inv_temp_filter)
+
     def run(self, state: SamplingState):
         match state.state:
             case SS.INIT:
@@ -259,6 +262,7 @@ class SS_Fused(SS_Base):
 
         state.sample = state.empty_sample()
         mask_is_bits = state.fused_mask is not None and state.fused_mask.dtype == torch.int32
+        seeds = state.rand_u32 if isinstance(state.rand_u32, torch.Tensor) else None
         ext.fused_sampler(
             logits,
             None if mask_is_bits else state.fused_mask,
@@ -268,13 +272,14 @@ class SS_Fused(SS_Base):
             state.fused_dim or state.dim,
             self.inv_temp,
             self.minp_log,
-            state.rand_u32,
+            state.rand_u32 if seeds is None else 0,
             self.mode,
             self.filters,
             self.top_k,
             self.top_p,
             self.inv_temp_filter,
             histogram,
+            seeds,
         )
         state.state = SS.DONE
 
@@ -1223,7 +1228,7 @@ class CustomSampler(Sampler):
         self,
         logits,
         sequence_ids: torch.Tensor | None = None,
-        rand_u32: int | None = None,
+        rand_u32: int | torch.Tensor | None = None,
         tokenizer: Tokenizer | None = None,
         logit_mask: torch.Tensor | None = None,
         return_state: bool = False

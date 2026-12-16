@@ -30,7 +30,8 @@ void fused_sampler
     int top_k,
     float top_p,
     float inv_temp_filter,
-    const c10::optional<at::Tensor>& histogram
+    const c10::optional<at::Tensor>& histogram,
+    const c10::optional<at::Tensor>& row_seeds
 );
 
 void apply_logit_bitmask
