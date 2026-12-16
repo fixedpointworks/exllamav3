@@ -191,8 +191,12 @@ class GDNState:
                 # Queue the rewind to ride along on the next forward_tp/prefill_tp (or flush before
                 # any other TP recurrent-cache RPC), avoiding a dedicated pipe round-trip every step
                 self.cache.model.tp_pending_rewinds.append((id(self.cache),) + args)
-            # The scratch row now holds the committed state: the whole pass, or the replayed
-            # accepted prefix. It becomes the base row
+        self._finish_rewind(num_tokens)
+
+
+    def _finish_rewind(self, num_tokens):
+        # The scratch row now holds the whole pass or the replayed accepted prefix.
+        if self.last_history:
             self.parity = 1 - self.parity
         self.position -= num_tokens
         self.last_history = 0

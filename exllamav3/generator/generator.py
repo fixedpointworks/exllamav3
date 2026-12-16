@@ -51,6 +51,8 @@ class Generator:
     _decode_hot = False
     _packed_prefill_ok = False
     _can_mix_mrope = False
+    _batch_mtp = False
+    _verify_ready = None
 
     def __init__(
         self,
@@ -476,6 +478,11 @@ class Generator:
             draft_model.attach_to(model)
         self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
         self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
+        self._batch_mtp = (
+            self.mtp_draft and model.caps.get("batch_mtp", False)
+            and not model.loaded_tp and len(model.active_devices) == 1
+        )
+        self._verify_ready = torch.cuda.Event(blocking = True) if self._batch_mtp else None
 
         # Confidence-calibrated draft truncation (draft model + dynamic draft, any mode). For
         # DFlash the fixed-size drafted block is truncated before verification; for AR draft
@@ -1863,7 +1870,13 @@ class Generator:
         if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
-        torch.cuda.current_stream(device).synchronize()
+        stream = torch.cuda.current_stream(device)
+        ready = self._verify_ready
+        if ready is None:
+            stream.synchronize()
+        else:
+            ready.record(stream)
+            ready.synchronize()
         if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = True)
 
@@ -2725,6 +2738,12 @@ class Generator:
         rewound_jobs = set()
         j = 0
 
+        # A checkpoint rewind can replace a state mid-window. Such jobs need immediate settlement.
+        drops = None
+        if (self._batch_mtp and draft_len and batch_states and batch_size == len(batch_jobs)
+                and not any(job.banned_strings or job.checkpoint for job in batch_jobs)):
+            drops = [0] * batch_size
+
         # Reject the trailing draft positions after the last accepted token at index i: count them, roll back the
         # job's recurrent state and return cache pages to the accepted position
         def reject_remainder(job_, j_, i_, batch_states_):
@@ -2734,7 +2753,9 @@ class Generator:
             job_.rejected_draft_tokens += num_rejected
 
             # Rewind recurrent states
-            if batch_states_ is not None:
+            if drops is not None:
+                drops[j_] = num_rejected
+            elif batch_states_ is not None:
                 batch_states_[j_].rewind(num_rejected)
 
             # Rewind cache position (draft model cache layout is always the same as target)
@@ -2813,6 +2834,7 @@ class Generator:
             # per-job synchronize would drain the GPU sixty times a round at large batch sizes, with the host's
             # bookkeeping for each job falling into the drained gap
             staged_jobs = {}
+            full_window = drops is not None and draft_tokens.device.type == "cpu"
             pinned_w = getattr(self, "draft_sample_pinned", None)
             if pinned_w is None or pinned_w.shape[0] < batch_size or pinned_w.shape[1] < W:
                 pinned_w = torch.empty((max(batch_size, 32), max(W, 8)), dtype = torch.long, pin_memory = True)
@@ -2835,6 +2857,7 @@ class Generator:
                     and not getattr(job.sampler, "is_stateful", True)
                 )
                 if not can_stage_first:
+                    full_window = False
                     continue
                 dev_spec = spec_llg_masks.get(id(job))
                 if dev_spec is not None:
@@ -2872,9 +2895,12 @@ class Generator:
                         pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
                         sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
                     staged.append((sampled, False))
+                    full_window = full_window and is_cuda
+                full_window = full_window and stage_n == W
                 staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway
             self._sync_verify_pass(batch_logits.device)
+            prefixes = ext.generator_draft_prefix(pinned_w, draft_tokens[:batch_size]) if full_window else None
             for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                 if a == b: continue
                 job_logits = batch_logits[a:b, :, :]
@@ -2894,7 +2920,12 @@ class Generator:
                 st = staged_jobs.get(id(job))
                 if st is not None:
                     staged, rng_state = st
-                for i in range(W):
+                emitted = prefixes is not None and job.receive_plain_window(pinned_w, j, prefixes[j], results)
+                if emitted:
+                    positions_used = accepted_length = prefixes[j]
+                    sampled_token = staged[accepted_length - 1][0][0]
+                    rejected = reject_remainder(job, j, accepted_length - 1, batch_states)
+                for i in range(0 if emitted else W):
                     positions_used = i + 1
                     token_logits = job_logits[:, i:i + 1, :]
                     if staged is not None and i < len(staged):
@@ -2957,7 +2988,9 @@ class Generator:
                     # draft acceptance so state can be stashed at an exact page boundary.
                     if draft_tokens is not None and i < batch_logits.shape[1] - 1:
                         cp_boundary = batch_states is not None and job.is_stash_boundary()
-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
+                        mismatch = (i + 1 == prefixes[j] if prefixes is not None
+                                    else draft_tokens[j, i].item() != sampled_token.item())
+                        if mismatch or cp_boundary:
                             rejected = reject_remainder(job, j, i, batch_states)
                             break
 
@@ -3003,7 +3036,7 @@ class Generator:
                         job.rng.randint(0, (1 << 32) - 1)
 
                 # Make sure outgoing state is valid if entire draft was accepted
-                if batch_states and draft_tokens is not None and rejected == 0:
+                if drops is None and batch_states and draft_tokens is not None and rejected == 0:
                     batch_states[j].rewind(0)
 
                 # Record per-round draft stats. Skip abandoned windows (banned-string rewind);
@@ -3022,6 +3055,9 @@ class Generator:
                 accepted_lengths.append(accepted_length)
                 last_sampled_tokens.append(sampled_token.item())
                 j += 1
+
+        if drops is not None:
+            self.model.rewind_mtp_batch(batch_states, drops, W)
 
         if self.sparse_head is not None:
             self._sparse_head_update(batch_jobs, accepted_lengths)

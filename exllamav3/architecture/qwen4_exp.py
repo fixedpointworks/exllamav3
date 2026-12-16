@@ -20,6 +20,9 @@ from ..modules import (
     PLELayer,
 )
 from ..modules.gated_rmsnorm import GatedRMSNorm
+from ..modules.gated_delta_net import GDNLayerState
+from ..modules.ple import PLELayerState
+from ..ext import exllamav3_ext as ext
 from ..modules.qsa_indexer import QSAIndexer
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
@@ -420,6 +423,7 @@ class Qwen4ExpModel(Model):
             "recurrent_states": True,
             "default_recurrent_checkpoint_interval": 2048,
             "linear_attn": True,
+            "batch_mtp": len(config.ple_layer_ids) == 1 and config.layer_types.count("linear_attention") == 30,
         })
         self.recurrent_state_cls = GDNState
 
@@ -427,6 +431,25 @@ class Qwen4ExpModel(Model):
         if config.vision:
             self.caps.update({"mrope": True})
             self.g_rope = RoPE("cpu", config.rope_settings)
+
+    def rewind_mtp_batch(self, states, drops, width):
+        """Settle a row-major target pass before any of its slots can be reused."""
+        cache = states[0].cache
+        layers = cache.get_all_recurrent_layers().values()
+        gdn = [l for l in layers if isinstance(l, GDNLayerState)]
+        ple, = [l for l in layers if isinstance(l, PLELayerState)]
+        shape = (len(states), width, 1)
+        assert len(gdn) + 1 == len(layers) and all(l.spec_shape == shape for l in gdn)
+        rows = []
+        for i, (state, drop) in enumerate(zip(states, drops, strict = True)):
+            assert state.cache is cache and state.last_history == width - 1
+            assert state.spec_shape == shape and state.spec_row == i
+            rows.append((state.slot, state.parity, drop))
+        ext.rewind_gdn_batch([l.rewind_layer() for l in gdn], rows, width,
+                             ple.conv_state, ple.id_state, ple.win, ple.ctx)
+        for state, drop in zip(states, drops):
+            state._finish_rewind(drop)
+
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:

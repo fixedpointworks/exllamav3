@@ -830,6 +830,48 @@ class Job:
         return self.new_tokens > self.max_rq_tokens - self.rq_margin
 
 
+    def receive_plain_window(self, sampled, row, count, results):
+        """Consume an uninterrupted text window. Check every exit before changing the job."""
+        seq = self.sequences[0]
+        end = self.new_tokens + count
+        if (self.filters or self.forced_sample or self.stop_strings or self.banned_strings
+                or self.return_probs or self.return_top_tokens or self.return_logits
+                or self.held_tokens or self.held_text or self.checkpoint_rewound
+                or self.new_tokens < 0 or end >= self.max_new_tokens or end > self.max_rq_tokens - self.rq_margin
+                or seq.kv_position % PAGE_SIZE + count >= PAGE_SIZE):
+            return False
+        detector = self.loop_detector
+        if detector and detector.can_stop_within(count):
+            return False
+        tokens = sampled[row:row + 1, :count]
+        ids = tokens[0].tolist()
+        vocab = self.generator.tokenizer.get_id_to_piece_list(self.decode_special_tokens)
+        pieces = []
+        for token in ids:
+            if token in self.stop_tokens:
+                return False
+            piece = vocab[token]
+            if not piece or "�" in piece:
+                return False
+            pieces.append(piece)
+
+        seq.sequence_ids.append(tokens)
+        seq.kv_position += count
+        self.new_tokens = end
+        self.accepted_draft_tokens += count - 1
+        self.full_completion += "".join(pieces)
+        if detector:
+            detector.feed_many(ids)
+        # The staging buffer is reused next round. Stream events outlive it.
+        for piece, token in zip(pieces, tokens.clone().split(1, dim = 1)):
+            event = dict(job = self, stage = "streaming", eos = False, serial = self.serial_number,
+                         text = piece, token_ids = token)
+            if self.identifier is not None:
+                event["identifier"] = self.identifier
+            results.append(event)
+        return True
+
+
     def receive_sample(
         self,
         logits: torch.Tensor | None,

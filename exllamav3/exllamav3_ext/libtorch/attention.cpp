@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <numeric>
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -1398,10 +1399,13 @@ void BC_Attention::run
     // First run per slot executes eagerly (GEMM autotune, kernel warmup); the second run is
     // captured, then launched below like every later run, with only the I/O pointers patched.
     // A disabled graph runs the same C++ path eagerly every time
-    if (s.runs == 0 || s.graph->disabled)
+    // Leave the slot's replay state intact when capturing an enclosing graph.
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::Active;
+    if (capturing || s.runs == 0 || s.graph->disabled)
     {
         run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
                xk, xv, conv_state, conv_slots, clip_positions, nullptr);
+        if (capturing) return;
         s.runs = 1;
         return;
     }

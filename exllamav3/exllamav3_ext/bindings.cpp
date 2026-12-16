@@ -399,6 +399,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
             py::arg("g"), py::arg("beta"), py::arg("qkv_dim"), py::arg("g_dim"), py::arg("state"), py::arg("D"),
             py::arg("kind"), py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"),
             py::arg("v_head_dim"), py::arg("state_half"));
+    m.def("rewind_gdn_batch", &rewind_gdn_batch, py::call_guard<py::gil_scoped_release>());
     m.def("rewind_recurrent_layers", &rewind_recurrent_layers, "rewind_recurrent_layers");
     m.def("batched_scan_replay", &batched_scan_replay, py::arg("jobs"), py::arg("device_index"), py::arg("kind"),
           py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("k_head_dim"), py::arg("v_head_dim"),
@@ -426,6 +427,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("paged_kv_cache_update", &paged_kv_cache_update, "paged_kv_cache_update");
 
     m.def("partial_strings_match", &partial_strings_match, "partial_strings_match");
+    m.def("generator_draft_prefix", &generator_draft_prefix);
     m.def("generator_stage_decode", &generator_stage_decode, "generator_stage_decode");
     m.def("count_match_tensor", &count_match_tensor, "count_match_tensor");
 

@@ -247,6 +247,27 @@ def _staged_layer(device, num_slots, bsz, seqlen, nk, nv, dk, dv, state_dtype):
 
 
 @torch.inference_mode()
+def test_gdn_batch_with_ple_matches_independent_rewinds(device):
+    rows = [(2, 1, 0), (0, 0, 2), (3, 1, 3)]
+    layer = _staged_layer(device, 4, 3, 4, 2, 4, 64, 64, torch.half)
+    ring = torch.randn((4, 64, 7), device = device, dtype = torch.half)
+    ids = torch.arange(24).view(4, 6)
+    expected_ring, expected_ids = ring.clone(), ids.clone()
+    conv, state = layer.conv_state, layer.recurrent_state
+    initial_conv, initial_state = conv.clone(), state.clone()
+    for i, (slot, parity, drop) in enumerate(rows):
+        _rewind_layers([layer], slot, 3, drop, i, (3, 4, 1), 2 * slot + parity, 2 * slot + 1 - parity)
+        expected_ring[slot, :, :4] = ring[slot, :, 3 - drop : 7 - drop]
+        expected_ids[slot, :3] = ids[slot, 3 - drop : 6 - drop]
+    expected_conv, expected_state = conv.clone(), state.clone()
+    conv.copy_(initial_conv)
+    state.copy_(initial_state)
+    ext.rewind_gdn_batch([layer.rewind_layer()], rows, 4, ring, ids, 4, 3)
+    assert torch.equal(conv, expected_conv) and torch.equal(state, expected_state)
+    assert torch.equal(ring, expected_ring) and torch.equal(ids, expected_ids)
+
+
+@torch.inference_mode()
 def test_rewind_layers_mixed_geometries(device):
     # One call over layers of two geometries and both state dtypes, more than a launch's worth of one of them, leaves
     # every layer exactly where a call over that layer alone does

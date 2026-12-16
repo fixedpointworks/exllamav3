@@ -377,6 +377,10 @@ class LoopDetector:
             return exact or (recent >= NEAR_EXACT_RATE and span >= self.lowdiv_len)
         return True
 
+    def can_stop_within(self, count: int) -> bool:
+        """Even an exact loop must span its minimum length before it can stop generation."""
+        return self._t + count >= min(self.exact_len, self.min_len)
+
     def feed_many(self, tokens: list[int] | torch.Tensor) -> list[int] | None:
         """
         Observe several generated tokens.

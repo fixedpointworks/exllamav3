@@ -68,3 +68,22 @@ void generator_stage_decode
         p.data_ptr<int64_t>()[page_offset[b] * p.stride(-1)] = tok;
     }
 }
+
+
+// Include the final target token, whether the first mismatch or the bonus token.
+std::vector<int> generator_draft_prefix(const at::Tensor& sampled, const at::Tensor& draft)
+{
+    TORCH_CHECK(sampled.device().is_cpu() && draft.device().is_cpu());
+    TORCH_CHECK(sampled.dim() == 2 && draft.dim() == 2 &&
+                sampled.size(0) >= draft.size(0) && sampled.size(1) > draft.size(1));
+    auto values = sampled.accessor<int64_t, 2>();
+    auto guesses = draft.accessor<int64_t, 2>();
+    std::vector<int> lengths(draft.size(0));
+    for (int r = 0; r < draft.size(0); ++r)
+    {
+        int i = 0;
+        while (i < draft.size(1) && values[r][i] == guesses[r][i]) ++i;
+        lengths[r] = i + 1;
+    }
+    return lengths;
+}

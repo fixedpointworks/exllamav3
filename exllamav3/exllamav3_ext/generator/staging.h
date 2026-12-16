@@ -16,3 +16,5 @@ void generator_stage_decode
     const std::vector<at::Tensor>& page_seq,
     const std::vector<int64_t>& page_offset
 );
+
+std::vector<int> generator_draft_prefix(const at::Tensor& sampled, const at::Tensor& draft);

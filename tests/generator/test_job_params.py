@@ -4,11 +4,13 @@ Job construction parameters and requeue bookkeeping: max_new_tokens is taken exa
 Checked against the documented Job contract, on CPU without a model.
 """
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
+from exllamav3.ext import exllamav3_ext as ext
 from exllamav3.generator.job import Job
 from exllamav3.generator.pagetable import PAGE_SIZE
 
@@ -53,7 +55,6 @@ def test_requeue_carries_token_count():
 
 def _queued_job(mtp_draft, prompt_len = 100, max_rq_tokens = 1900):
     """A single-sequence job queued on a stand-in generator with a recurrent cache (2048-token checkpoints)"""
-    from types import SimpleNamespace
     generator = SimpleNamespace(
         max_total_tokens = 65536, max_draft_tokens = 3, recurrent_checkpoint_interval = 2048,
         recurrent_cache = object(), mtp_draft = mtp_draft, pagetable = SimpleNamespace(max_pages = 1 << 20),
@@ -105,3 +106,29 @@ def test_final_segment_fits_the_cache(mtp_draft):
     assert _reserved(job) == generator.max_total_tokens
     job.new_tokens = job.max_new_tokens
     assert not job.requeue_due()
+
+
+def test_mtp_window_includes_mismatch_and_keeps_streamed_tokens():
+    sampled = torch.tensor([[1, 0, 2, 0, 3, 0], [1, 0, 3, 0, 2, 0], [2, 0, 1, 0, 3, 0]])[:, ::2]
+    drafts = torch.tensor([[1, 2, 0], [1, 2, 0], [1, 2, 0]])[:, :2]
+    lengths = ext.generator_draft_prefix(sampled, drafts)
+    assert lengths == [3, 2, 1]
+
+    job, generator = _queued_job(True)
+    generator.tokenizer = SimpleNamespace(get_id_to_piece_list = lambda special: ["", "a", "b", "c"])
+    seq = job.sequences[0]
+    seq.kv_position = PAGE_SIZE - 2
+    events = []
+    assert not job.receive_plain_window(sampled, 1, lengths[1], events)
+    seq.kv_position = 99
+    job.stop_tokens.add(3)
+    assert not job.receive_plain_window(sampled, 1, lengths[1], events)
+    assert not events and job.new_tokens == 0 and len(seq.sequence_ids) == 100
+    job.stop_tokens.clear()
+    assert job.receive_plain_window(sampled, 1, lengths[1], events)
+    sampled.zero_()
+    assert [e["token_ids"].item() for e in events] == [1, 3]
+    assert [e["text"] for e in events] == ["a", "c"]
+    assert job.full_completion == "ac" and job.accepted_draft_tokens == 1
+    assert job.new_tokens == 2 and seq.kv_position == 101
+    assert seq.sequence_ids.torch()[0, -2:].tolist() == [1, 3]

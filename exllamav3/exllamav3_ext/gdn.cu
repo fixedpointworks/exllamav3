@@ -10,6 +10,7 @@
 #include "gdn.cuh"
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <map>
 
 using bfloat16 = __nv_bfloat16;
@@ -3060,7 +3061,20 @@ void batched_scan_replay
     }
 }
 
-void rewind_recurrent_layers
+namespace
+{
+struct RewindBatch
+{
+    std::map<int, std::vector<ConvRewindJob>> conv;
+    std::map<std::array<int, 7>, std::vector<ScanReplayJob>> replay;
+
+    void add(const std::vector<RewindLayer>& layers, int slot, int last_history, int num_tokens,
+             int spec_row, int bsz, int seqlen, int tstride, int base_row, int scratch_row);
+    void launch() const;
+};
+}
+
+void RewindBatch::add
 (
     std::vector<RewindLayer> const& layers,
     int slot,
@@ -3082,8 +3096,6 @@ void rewind_recurrent_layers
     // Row-major pass: row b's tokens start at b * seqlen, one row apart; token-major: at b, bsz apart
     size_t row0 = tstride == 1 ? (size_t) spec_row * seqlen : spec_row;
 
-    std::map<int, std::vector<ConvRewindJob>> conv;
-    std::map<std::array<int, 7>, std::vector<ScanReplayJob>> replay;
     for (const RewindLayer& l : layers)
     {
         TORCH_CHECK(num_tokens <= l.conv_cols - l.conv_k,
@@ -3102,8 +3114,66 @@ void rewind_recurrent_layers
             l.state + scratch_row * state_row,
             l.D, prefix, tstride);
     }
+}
+
+void RewindBatch::launch() const
+{
     for (auto const& [device_index, jobs] : conv)
         batched_conv_rewind(jobs, device_index);
     for (auto const& [key, jobs] : replay)
         batched_scan_replay(jobs, key[0], key[1], key[2], key[3], key[4], key[5], key[6] != 0);
+}
+
+
+void rewind_recurrent_layers
+(
+    std::vector<RewindLayer> const& layers,
+    int slot,
+    int last_history,
+    int num_tokens,
+    int spec_row,
+    int bsz,
+    int seqlen,
+    int tstride,
+    int base_row,
+    int scratch_row
+)
+{
+    RewindBatch batch;
+    batch.add(layers, slot, last_history, num_tokens, spec_row, bsz, seqlen, tstride, base_row, scratch_row);
+    batch.launch();
+}
+
+
+void rewind_gdn_batch
+(
+    const std::vector<RewindLayer>& layers,
+    const std::vector<std::array<int, 3>>& rows,
+    int width,
+    at::Tensor ring,
+    at::Tensor ids,
+    int win,
+    int ctx
+)
+{
+    TORCH_CHECK(width > 1 && !layers.empty(), "Expected a speculative GDN pass");
+    TORCH_CHECK(ring.is_cuda() && ring.dim() == 3 && ring.element_size() == 2 && ring.is_contiguous());
+    TORCH_CHECK(ids.device().is_cpu() && ids.dim() == 2 && ids.is_contiguous() && ids.size(0) == ring.size(0));
+    TORCH_CHECK(win > 0 && ctx > 0 && win + width - 1 <= ring.size(2) && ctx + width - 1 <= ids.size(1));
+    TORCH_CHECK(rows.size() <= ring.size(0));
+    auto* tokens = ids.data_ptr<int64_t>();
+    RewindBatch batch;
+    for (int i = 0; i < (int) rows.size(); ++i)
+    {
+        auto [slot, parity, drop] = rows[i];
+        TORCH_CHECK(slot >= 0 && slot < ring.size(0) && (parity == 0 || parity == 1));
+        batch.add(layers, slot, width - 1, drop, i, rows.size(), width, 1,
+                  2 * slot + parity, 2 * slot + 1 - parity);
+        uintptr_t dst = (uintptr_t) ring.data_ptr() + slot * ring.stride(0) * sizeof(uint16_t);
+        uintptr_t src = dst + (ring.size(2) - win - drop) * sizeof(uint16_t);
+        batch.conv[ring.get_device()].emplace_back(src, dst, ring.size(1), win, ring.size(2));
+        int64_t* row = tokens + slot * ids.size(1);
+        std::memmove(row, row + ids.size(1) - ctx - drop, ctx * sizeof(int64_t));
+    }
+    batch.launch();
 }

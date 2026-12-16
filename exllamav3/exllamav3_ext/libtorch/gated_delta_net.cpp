@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <cstdlib>
 #include "gated_delta_net.h"
 #include <c10/cuda/CUDAGuard.h>
@@ -486,9 +487,12 @@ void BC_GatedDeltaNetSplit::run_bszN
     Slot& s = slot(bsz, seqlen, history);
     TORCH_CHECK(s.configured, "BC_GatedDeltaNetSplit::run_bszN: slot not configured");
 
-    if (s.graph->disabled || (!s.graph->ready && !s.graph->ready_to_record))
+    // Leave the slot's replay state intact when capturing an enclosing graph.
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::Active;
+    if (capturing || s.graph->disabled || (!s.graph->ready && !s.graph->ready_to_record))
     {
         run_bszN_gr(x, y, conv_state, recurrent_state, slots, slots_scan, history, slots_in, s, nullptr);
+        if (capturing) return;
         s.graph->ready_to_record = true;
         s.graph_state_size = (int) conv_state.size(2);
         s.graph_hist_stride = (int) recurrent_state.size(1);

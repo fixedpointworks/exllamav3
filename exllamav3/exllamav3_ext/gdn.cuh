@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -339,6 +340,19 @@ void rewind_recurrent_layers
     int tstride,
     int base_row,
     int scratch_row
+);
+
+// A row-major verification pass with one PLE ring and a shared set of GDN layers.
+// Each row supplies its cache slot, current parity and number of rejected draft tokens.
+void rewind_gdn_batch
+(
+    const std::vector<RewindLayer>& layers,
+    const std::vector<std::array<int, 3>>& rows,
+    int width,
+    at::Tensor ring,
+    at::Tensor ids,
+    int win,
+    int ctx
 );
 
 // kind: 0 = gated delta rule, 1 = Mamba2, 2 = KDA (channelwise decay; requires 128x128 heads)

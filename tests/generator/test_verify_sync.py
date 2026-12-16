@@ -23,7 +23,9 @@ def _record(monkeypatch):
 @pytest.mark.parametrize("mtp", [True, False])
 def test_verify_sync_ticks_before_the_wait(monkeypatch, device, mtp):
     calls = _record(monkeypatch)
-    stand_in = SimpleNamespace(model = SimpleNamespace(config = SimpleNamespace(infer_params = None)), mtp_draft = mtp)
+    stand_in = Generator.__new__(Generator)
+    stand_in.model = SimpleNamespace(config = SimpleNamespace(infer_params = None))
+    stand_in.mtp_draft = mtp
     Generator._sync_verify_pass(stand_in, device)
     if mtp:
         assert calls == [("hot", False, False), "tick", ("hot", False, True)]
@@ -128,11 +130,16 @@ def test_busy_generator_keeps_the_handoff(monkeypatch):
 
 def test_verify_sync_skips_hot_drop_without_draft_cpu_host(monkeypatch, device):
     calls = _record(monkeypatch)
-    cfg_text_only = SimpleNamespace(infer_params = None, moe_cpu_hosts = {"text": object()})
-    Generator._sync_verify_pass(SimpleNamespace(model = SimpleNamespace(config = cfg_text_only), mtp_draft = True), device)
+    cfg = SimpleNamespace(infer_params = None, moe_cpu_hosts = {"text": object()})
+    g = Generator.__new__(Generator)
+    g.model = SimpleNamespace(config = cfg)
+    g.mtp_draft = True
+    g._verify_ready = torch.cuda.Event(blocking = True)
+    g._sync_verify_pass(device)
+    assert g._verify_ready.query()
     assert calls == ["tick"]
 
     calls.clear()
-    cfg_with_mtp = SimpleNamespace(infer_params = None, moe_cpu_hosts = {"text": object(), "mtp": object()})
-    Generator._sync_verify_pass(SimpleNamespace(model = SimpleNamespace(config = cfg_with_mtp), mtp_draft = True), device)
+    cfg.moe_cpu_hosts["mtp"] = object()
+    g._sync_verify_pass(device)
     assert calls == [("hot", False, False), "tick", ("hot", False, True)]

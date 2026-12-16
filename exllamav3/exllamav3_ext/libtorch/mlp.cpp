@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include "mlp.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -99,9 +100,12 @@ void BC_GatedMLP::run_bszN
 
     Graph& g = graph_bszN[graphidx];
 
-    if (g.disabled || (!g.ready && !g.ready_to_record))
+    // Leave the slot's replay state intact when capturing an enclosing graph.
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::Active;
+    if (capturing || g.disabled || (!g.ready && !g.ready_to_record))
     {
         run_bszN_gr(x, d, num_tokens, nullptr);
+        if (capturing) return;
         g.ready_to_record = true;
     }
     else
