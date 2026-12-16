@@ -537,7 +537,7 @@ class PLELayer(Module):
         """
         bsz, seq = streams.shape[:2]
         H, D = self.hc_mult, self.hidden_size
-        emb = self.ple_embedding.forward(token_history, params)               # (bsz, seq, ple_dim)
+        emb = self._embedding(token_history, params)
         if self.head_norm is not None:
             heads = self.ple_embedding.num_heads
             emb = self.head_norm.forward(emb.view(bsz, seq, heads, -1), params, out_dtype = torch.half).flatten(-2)
@@ -750,6 +750,22 @@ class PLELayer(Module):
             )
         return False
 
+    def _packed_history(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
+        # Each token is a one-position history. This lets the existing hash deduplicate
+        # across segments without hashing the carried context or crossing a boundary.
+        packed = params["packed_prefill"]
+        ids = self._prepare_ids(input_ids)
+        prefix, _, _ = self._state_history(ids.new_empty((len(packed) - 1, 0)), params)
+        width = self.ple_embedding.context_len + 1
+        return torch.cat([
+            torch.cat((prefix[i], ids[0, start:end])).unfold(0, width, 1)
+            for i, (start, end) in enumerate(zip(packed, packed[1:]))
+        ])
+
+    def _embedding(self, history: torch.Tensor, params: dict) -> torch.Tensor:
+        emb = params.get("ple_embeddings")
+        return emb if emb is not None else self.ple_embedding.forward(history, params)
+
     def prefetch(self, input_ids: torch.Tensor, params: dict):
         """
         Called by the model before its first layers are issued: stage the n-gram rows for the
@@ -759,6 +775,8 @@ class PLELayer(Module):
         not used, so this can only affect timing, never results.
         """
         if params.get("packed_prefill") is not None:
+            if input_ids.numel() >= PREFETCH_MIN_TOKENS:
+                self.ple_embedding.prefetch(self._packed_history(input_ids, params))
             return
         if input_ids.dim() == 2:
             n = input_ids.shape[0] * input_ids.shape[1]
@@ -821,10 +839,13 @@ class PLELayer(Module):
                 k: v for k, v in params.items()
                 if k not in ("packed_prefill", "dev_cache", "ple_keep_rows")
             }
+            history = self._packed_history(ids, params)
+            embeddings = self.ple_embedding.forward(history, params).view(1, seq, -1)
             seg_outs = []
             for seg_i, (s0, s1) in enumerate(zip(packed[:-1], packed[1:])):
                 seg_params = dict(base_params)
                 seg_params["input_ids"] = ids[:, s0:s1]
+                seg_params["ple_embeddings"] = embeddings[:, s0:s1]
                 if rsg is not None:
                     seg_params["recurrent_states"] = rsg[seg_i:seg_i + 1]
                 if rslots is not None:
@@ -876,7 +897,7 @@ class PLELayer(Module):
                     elif seq > 1 and win > 0:
                         can_in_place_state = False
                     if can_in_place_state:
-                        emb = self.ple_embedding.forward(history, params)
+                        emb = self._embedding(history, params)
                         if not emb.is_contiguous():
                             emb = emb.contiguous()
                         H, D = self.hc_mult, self.hidden_size

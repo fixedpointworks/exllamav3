@@ -362,3 +362,40 @@ def test_ngram_gather_async_bounds(table_file):
     with pytest.raises(IndexError, match = "out of range"):
         ext.ngram_gather_start_cpu(fd, base, row_bytes, torch.tensor([-1, 0], dtype = torch.int64), 0, ROWS, out)
     ext.ngram_gather_wait_cpu(0)
+
+
+@pytest.mark.platform("linux")
+def test_ngram_gather_shards(table_file):
+    _, fd, base, width, data = table_file
+    # Non-contiguous shard offsets and a short final shard.
+    offsets = [base + i * width for i in (2048, 0, 4000)]
+    args = ([fd] * 3, offsets, 1024, 2048 + 17, width)
+    ids = torch.tensor([0, 1023, 1024, 2047, 2048, 2064])
+    out = torch.empty((len(ids), width), dtype = torch.uint8)
+    handle = ext.ngram_gather_shards_cpu(*args, ids, out)
+    if not handle:
+        pytest.skip("Sharded mmap requires warm pages and filesystem support for RWF_NOWAIT")
+    ext.ngram_gather_wait_cpu(handle)
+    assert np.array_equal(out.numpy(), data[[2048, 3071, 0, 1023, 4000, 4016]])
+    with pytest.raises(IndexError, match = "out of range"):
+        ext.ngram_gather_shards_cpu(*args, torch.tensor([2065]), out)
+    offsets[2] = base + (ROWS - 1) * width
+    with pytest.raises(RuntimeError, match = "outside file"):
+        ext.ngram_gather_shards_cpu(*args, ids, out)
+
+
+def test_packed_ple_hash_respects_segment_history():
+    from exllamav3.modules.ple import PLELayer
+    from exllamav3.tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
+
+    layer = PLELayer(None, "ple", -1, 128, 1, 256, 3, 1, EOS, 0, 1e-6,
+                     mm_token_id = 9, stateless = True)
+    ids = torch.tensor([[5, 6, 7, FIRST_MM_EMBEDDING_INDEX, 7, EOS, 5, 6]])
+    params = {"packed_prefill": (0, 3, 4, 8), "prev_ids": torch.tensor([[-1, -1], [2, 3], [1, EOS]])}
+    history = layer._packed_history(ids, params)
+    mult, offsets, sizes = hash_params(3, 1, 43)
+    count, uids, inverse, _, _ = run_hash(history, 1, mult, offsets, sizes, 1)
+    segments = [[EOS, EOS, 5, 6, 7], [2, 3, 9], [1, EOS, 7, EOS, 5, 6]]
+    expected = torch.cat([brute_ref(torch.tensor([s]), len(s) - 2, 3, 1, mult, offsets, sizes) for s in segments])
+    assert torch.equal(uids[:count], expected.unique())
+    assert torch.equal(uids[inverse], expected)

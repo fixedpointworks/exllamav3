@@ -114,6 +114,19 @@ int64_t ngram_gather_start_cpu
     at::Tensor out
 );
 
+#ifndef _WIN32
+int64_t ngram_gather_shards_cpu
+(
+    const std::vector<int>& fds,
+    const std::vector<int64_t>& offsets,
+    int64_t rows_per_shard,
+    int64_t num_rows,
+    int64_t row_bytes,
+    const at::Tensor& uids,
+    at::Tensor out
+);
+#endif
+
 void ngram_gather_wait_cpu
 (
     int64_t handle

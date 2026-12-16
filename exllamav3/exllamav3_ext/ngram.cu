@@ -850,25 +850,18 @@ static int available_cpus()
 
 // Probe a handful of evenly spaced runs with RWF_NOWAIT to tell whether a large prefill
 // gather is already warm in the OS page cache (so we don't wake 128 threads onto 1-2 host LPs)
-static bool probe_runs_warm(
-    int fd,
-    int64_t base_offset,
-    int64_t row_bytes,
-    int64_t uid_base,
-    const int64_t* up,
-    const std::vector<std::pair<int64_t, int64_t>>& runs
-)
+template<typename Locate>
+static bool probe_runs_warm(size_t n_runs, Locate locate)
 {
 #ifdef RWF_NOWAIT
     constexpr size_t PROBE_N = 8;
-    size_t n_runs = runs.size();
     if (!n_runs) return true;
     uint8_t probe_byte = 0;
     struct iovec iov { &probe_byte, 1 };
     size_t step = std::max<size_t>(1, n_runs / PROBE_N);
     for (size_t r = 0, tested = 0; r < n_runs && tested < PROBE_N; r += step, ++tested)
     {
-        int64_t off = base_offset + (up[runs[r].first] - uid_base) * row_bytes;
+        auto [fd, off] = locate(r);
         ssize_t got = preadv2(fd, &iov, 1, (off_t) off, RWF_NOWAIT);
         if (got != 1) return false;
     }
@@ -888,6 +881,8 @@ struct GatherJob
     uint8_t* op;
     std::shared_ptr<MmapRegion> mmap_reg;
     const uint8_t* mmap_base = nullptr;
+    std::vector<std::shared_ptr<MmapRegion>> shards;
+    std::vector<const uint8_t*> row_ptrs;
     std::vector<int64_t> uids_owned;
     std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
     size_t next = 0;                                  // guarded by GatherPool::mx
@@ -906,6 +901,12 @@ struct GatherPool
 
     static void read_span(GatherJob* c, int64_t i0, int64_t i1)
     {
+        if (!c->row_ptrs.empty())
+        {
+            for (int64_t i = i0; i < i1; ++i)
+                std::memcpy(c->op + i * c->row_bytes, c->row_ptrs[i], c->row_bytes);
+            return;
+        }
         if (c->mmap_base)
         {
             int64_t i = i0;
@@ -1067,7 +1068,11 @@ static size_t prepare_large_gather(
                 job->mmap_base = job->mmap_reg->base;
             }
         }
-        if (probe_runs_warm(job->fd, job->base_offset, job->row_bytes, job->uid_base, job->up, runs))
+        auto locate = [&](size_t r) {
+            const int64_t row = job->up[runs[r].first] - job->uid_base;
+            return std::make_pair(job->fd, job->base_offset + row * job->row_bytes);
+        };
+        if (probe_runs_warm(runs.size(), locate))
         {
             int cpus = available_cpus();
             max_workers = (size_t) std::max(1, std::min(cpus, 8));
@@ -1227,6 +1232,68 @@ int64_t ngram_gather_start_cpu
     size_t max_workers = prepare_large_gather(job, runs, U);
     gather_pool()->submit(job, max_workers);
     return (int64_t) (uintptr_t) job;
+}
+
+// One async job for all cache misses. Return 0 without submitting if mmap
+// is unavailable or the sampled pages are cold: parallel preads handle faults better.
+int64_t ngram_gather_shards_cpu
+(
+    const std::vector<int>& fds,
+    const std::vector<int64_t>& offsets,
+    int64_t rows_per_shard,
+    int64_t num_rows,
+    int64_t row_bytes,
+    const at::Tensor& uids,
+    at::Tensor out
+)
+{
+    TORCH_CHECK(uids.device().is_cpu() && uids.dtype() == at::kLong && uids.is_contiguous(),
+                "ngram_gather_shards_cpu: expected contiguous int64 CPU indices");
+    const int64_t n = uids.numel();
+    TORCH_CHECK(out.device().is_cpu() && out.is_contiguous() && out.dim() == 2 &&
+                out.size(0) >= n && row_bytes > 0 && out.size(1) * out.element_size() == row_bytes,
+                "ngram_gather_shards_cpu: invalid output");
+    TORCH_CHECK(rows_per_shard > 0 && num_rows > 0 && fds.size() == offsets.size() &&
+                (num_rows - 1) / rows_per_shard + 1 == (int64_t) fds.size(),
+                "ngram_gather_shards_cpu: invalid shard layout");
+    if (!n) return 0;
+
+    py::gil_scoped_release release;
+    auto job = std::make_unique<GatherJob>();
+    job->row_bytes = row_bytes;
+    job->op = (uint8_t*) out.data_ptr();
+    job->shards.resize(fds.size());
+    job->row_ptrs.reserve(n);
+    const auto* up = uids.data_ptr<int64_t>();
+    for (int64_t i = 0; i < n; ++i)
+    {
+        TORCH_CHECK_INDEX(up[i] >= 0 && up[i] < num_rows, "ngram_gather_shards_cpu: row index out of range");
+        const int64_t s = up[i] / rows_per_shard;
+        auto& reg = job->shards[s];
+        if (!reg)
+        {
+            reg = mmap_cache()->get(fds[s]);
+            if (!reg) return 0;
+            const int64_t rows = std::min(rows_per_shard, num_rows - s * rows_per_shard);
+            TORCH_CHECK(offsets[s] >= 0 && offsets[s] <= (int64_t) reg->size &&
+                        rows <= ((int64_t) reg->size - offsets[s]) / row_bytes,
+                        "ngram_gather_shards_cpu: shard outside file");
+        }
+        job->row_ptrs.push_back(reg->base + offsets[s] + (up[i] % rows_per_shard) * row_bytes);
+    }
+
+    auto locate = [&](size_t i) {
+        const int64_t s = up[i] / rows_per_shard;
+        return std::make_pair(fds[s], offsets[s] + (up[i] % rows_per_shard) * row_bytes);
+    };
+    if (!probe_runs_warm(n, locate)) return 0;
+    const int workers = std::min(available_cpus(), 16);
+    const int64_t tasks = 4 * workers;
+    const int64_t chunk = std::max<int64_t>(1, (n + tasks - 1) / tasks);
+    for (int64_t i = 0; i < n; i += chunk)
+        job->tasks.emplace_back(i, std::min(i + chunk, n));
+    gather_pool()->submit(job.get(), workers);
+    return (int64_t) (uintptr_t) job.release();
 }
 
 void ngram_gather_wait_cpu(int64_t handle)

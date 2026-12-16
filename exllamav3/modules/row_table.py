@@ -161,6 +161,8 @@ class RowTable:
         assert all(s[0] == shapes[0][0] for s in shapes[:-1]) and shapes[-1][0] <= shapes[0][0], \
             f"shards of {self.key} must have equal row counts (last may be short)"
         assert all(s[1:] == shapes[0][1:] for s in shapes)
+        if any(s.dtype != stores[0].dtype for s in stores):
+            raise ValueError(f"All shards of {self.key} must have the same dtype")
         self.stores = stores
         self.on_disk = isinstance(stores[0], DiskTensorHandle)
         self.rows_per_shard = shapes[0][0] if len(stores) > 1 else sum(s[0] for s in shapes)
@@ -187,7 +189,7 @@ class RowTable:
             h0 = handles[0]
             rows = sum(h.num_rows for h in handles)
             if len(handles) > 1 and all(
-                h.filename == h0.filename and h.row_bytes == h0.row_bytes and
+                h.filename == h0.filename and h.dtype == h0.dtype and h.row_bytes == h0.row_bytes and
                 h.abs_offset == h0.abs_offset + s * h0.num_rows * h0.row_bytes
                 for s, h in enumerate(handles)
             ):
@@ -436,6 +438,12 @@ class RowTable:
 
     def _gather_rows_uncached(self, uids: torch.Tensor, out: torch.Tensor) -> list[int]:
         stores = self.stores
+        if self.on_disk and len(stores) > 1 and uids.numel() > 64 and hasattr(ext, "ngram_gather_shards_cpu"):
+            handle = ext.ngram_gather_shards_cpu(
+                [h._ensure_open() for h in stores], [h.abs_offset for h in stores],
+                self.rows_per_shard, self.num_rows, stores[0].row_bytes, uids, out)
+            if handle:
+                return [handle]
         if len(stores) > 1:
             # One searchsorted for every shard boundary
             bounds = torch.arange(1, len(stores), dtype = torch.int64) * self.rows_per_shard

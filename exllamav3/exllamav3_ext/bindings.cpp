@@ -166,6 +166,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_hash_cpu", &ngram_hash_cpu, "ngram_hash_cpu");
     m.def("ngram_gather_cpu", &ngram_gather_cpu, "ngram_gather_cpu");
     m.def("ngram_gather_start_cpu", &ngram_gather_start_cpu, "ngram_gather_start_cpu");
+#ifndef _WIN32
+    m.def("ngram_gather_shards_cpu", &ngram_gather_shards_cpu);
+#endif
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu, "ngram_gather_wait_cpu");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
     py::class_<NgramRowCache>(m, "NgramRowCache")

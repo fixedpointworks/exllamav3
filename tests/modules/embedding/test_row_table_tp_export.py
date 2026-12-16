@@ -63,6 +63,14 @@ def make_table(tmp_path, dtype, split_files):
     return exported, ref
 
 
+def test_rejects_mixed_shard_dtypes(tmp_path):
+    exported, _ = make_table(tmp_path, torch.float16, split_files = True)
+    last = exported["handles"][-1]
+    exported["handles"][-1] = (*last[:-1], "torch.float32")
+    with pytest.raises(ValueError, match = "same dtype"):
+        RowTable.from_export(exported)
+
+
 def row_ids():
     total = sum(ROWS)
     b = ROWS[0]
