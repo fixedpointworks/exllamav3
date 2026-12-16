@@ -284,3 +284,32 @@ def test_conv1d_update_zero_taps(device, history, activation):
         n = min(state_size, seqlen)
         expect[:, :, state_size - n:] = x[:, :, seqlen - n:]
     assert torch.equal(state, expect)
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("with_bias", [False, True])
+@torch.inference_mode()
+def test_packed_token_major_conv_preserves_slot_history(device, with_bias):
+    from types import SimpleNamespace
+    from exllamav3.cache.recurrent_util import prepare_for_recurrence
+    from exllamav3.modules.gated_delta_net_fn.conv1d import causal_conv1d_update, packed_conv1d_k4
+
+    torch.manual_seed(24)
+    lengths = [1, 65, 2, 3, 64, 301, 256]
+    states = [SimpleNamespace(slot = i) for i in [8, 4, 1, 3, 7, 5, 0]]
+    params = {"recurrent_states": states, "cache_seqlens": torch.zeros(len(states), dtype = torch.int32)}
+    ids = torch.zeros((1, sum(lengths)), dtype = torch.long)
+    state = torch.randn(10, 300, 9, device = device, dtype = torch.bfloat16)
+    expected = state.clone()
+    w = torch.randn(300, 4, device = device, dtype = torch.bfloat16)
+    bias = torch.randn(300, device = device, dtype = torch.bfloat16) if with_bias else None
+    for sizes in (lengths, lengths[::-1]):
+        params["packed_prefill"] = [0] + torch.tensor(sizes).cumsum(0).tolist()
+        prepare_for_recurrence(ids, params, model = None)
+        slots = params["recurrent_slots"].to(device)
+        x = torch.randn(1, sum(sizes), 300, device = device, dtype = torch.half)
+        parts = packed_conv1d_k4(x, state, slots, w, bias, params).split(sizes, dim = 1)
+        for i, part in enumerate(x.split(sizes, dim = 1)):
+            ref = causal_conv1d_update(part, expected, slots[i:i + 1], w, bias, token_major = True)
+            torch.testing.assert_close(parts[i], ref, rtol = 0, atol = 0)
+        assert torch.equal(state, expected)

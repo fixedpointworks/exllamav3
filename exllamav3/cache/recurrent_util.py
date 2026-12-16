@@ -64,6 +64,16 @@ def prepare_for_recurrence(input_ids: torch.Tensor, params: dict, model) -> torc
     # types without a parity run in place on their slot
     if rs is not None:
         history = bool(params.get("recurrent_history"))
+        packed = params.get("packed_prefill")
+        if packed is not None:
+            assert not history, "packed_prefill does not support recurrent_history"
+            assert len(rs) == len(packed) - 1, \
+                f"packed_prefill segment count mismatch: {len(rs)} states vs {len(packed) - 1} segments"
+            assert packed[0] == 0 and packed[-1] == input_ids.shape[1] and all(
+                a < b for a, b in zip(packed, packed[1:])
+            ), "packed_prefill offsets must partition the input"
+            # Segment boundaries and scan slots (including parity) are shared only within this pass.
+            params["packed_recurrent"] = {}
         # recurrent_spec_step: a speculative pass fed one token at a time; step 0 starts from the
         # base row like any speculative pass, later steps continue in place on the scratch row
         step = params.get("recurrent_spec_step") if history else None
@@ -87,9 +97,6 @@ def advance_recurrent_states(input_ids: torch.Tensor, params: dict, model):
     if rs:
         packed = params.get("packed_prefill")
         if packed is not None:
-            assert not history, "packed_prefill does not support recurrent_history"
-            assert len(rs) == len(packed) - 1, \
-                f"packed_prefill segment count mismatch: {len(rs)} states vs {len(packed) - 1} segments"
             for i, r in enumerate(rs):
                 r.position += packed[i + 1] - packed[i]
                 r.last_history = 0

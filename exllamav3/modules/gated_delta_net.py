@@ -6,7 +6,7 @@ from ..model.config import Config
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import QKV_SLICE
+from ..util.backend import QKV_SLICE, ROCM
 from ..model.model_tp_alloc import TPAllocation
 from .gated_rmsnorm import GatedRMSNorm
 from ..cache import Cache
@@ -34,6 +34,8 @@ _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
 _gdn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, gated_delta_rule_fn
+from .gated_delta_net_fn.gated_delta_rule import packed_gated_delta_rule
+from .gated_delta_net_fn.conv1d import packed_conv1d_k4
 from ..cache.recurrent import (
     mp_cache_recurrent_stash,
     mp_cache_recurrent_unstash,
@@ -1504,49 +1506,28 @@ class GatedDeltaNet(Module):
         if packed is not None:
             assert bsz == 1 and not save_history and not spec_step, \
                 "GatedDeltaNet packed_prefill requires bsz=1 and no history/spec_step"
-            slots_scan_cpu = get_for_device(params, "recurrent_slots_scan", "cpu", None)
-            seg_outs = []
-            for seg_i, (s0, s1) in enumerate(zip(packed[:-1], packed[1:])):
-                seg_qkv = (
-                    mixed_qkv[:, s0:s1, :].contiguous()
-                    if conv_token_major
-                    else mixed_qkv[:, :, s0:s1].contiguous()
+            if (
+                not ROCM and len(packed) > 2 and conv_token_major and
+                self.conv1d_weight_flat.shape[-1] == 4 and conv_state is not None
+            ):
+                convs = packed_conv1d_k4(
+                    mixed_qkv.contiguous(), conv_state, recurrent_slots, self.conv1d_weight_flat, self.conv1d_bias, params,
                 )
-                seg_rslot = None if recurrent_slots is None else recurrent_slots[seg_i:seg_i + 1]
-                seg_sslot = None if slots_scan is None else slots_scan[seg_i:seg_i + 1]
-                seg_params = {} if slots_scan_cpu is None else {"recurrent_slots_scan": slots_scan_cpu[seg_i:seg_i + 1]}
-                seg_conv = causal_conv1d_update(
-                    mixed_qkv = seg_qkv,
-                    conv_state = conv_state,
-                    recurrent_slots = seg_rslot,
-                    conv1d_weight = self.conv1d_weight_flat,
-                    conv1d_bias = self.conv1d_bias,
-                    history = False,
-                    params = seg_params,
-                    token_major = conv_token_major,
-                    incremental = False,
-                )
-                seg_out = gated_delta_rule_fn(
-                    mixed_qkv = seg_conv,
-                    beta = beta[:, s0:s1].contiguous(),
-                    g = g[:, s0:s1].contiguous(),
-                    recurrent_state = recurrent_state,
-                    recurrent_slots = seg_sslot,
-                    slots_in = None,
-                    history = False,
-                    save_state = save_state,
-                    num_k_heads = self.num_k_heads,
-                    num_v_heads = self.num_v_heads,
-                    k_dim = self.k_dim,
-                    v_dim = self.v_dim,
-                    k_head_dim = self.k_head_dim,
-                    v_head_dim = self.v_head_dim,
-                    params = seg_params,
-                    channelwise_g = self.kda,
-                )
-                seg_outs.append(seg_out)
-            core_attn_out = seg_outs[0] if len(seg_outs) == 1 else torch.cat(seg_outs, dim = 1)
-            del mixed_qkv, beta, g, seg_outs
+            else:
+                convs = []
+                for i, (s0, s1) in enumerate(zip(packed, packed[1:])):
+                    seg = mixed_qkv[:, s0:s1, :] if conv_token_major else mixed_qkv[:, :, s0:s1]
+                    convs.append(causal_conv1d_update(
+                        mixed_qkv = seg.contiguous(), conv_state = conv_state,
+                        recurrent_slots = None if recurrent_slots is None else recurrent_slots[i:i + 1],
+                        conv1d_weight = self.conv1d_weight_flat, conv1d_bias = self.conv1d_bias,
+                        token_major = conv_token_major,
+                    ))
+            core_attn_out = packed_gated_delta_rule(
+                convs, beta, g, recurrent_state, slots_scan, params, self.num_k_heads, self.num_v_heads,
+                self.k_head_dim, self.v_head_dim, self.kda,
+            )
+            del mixed_qkv, beta, g, convs
         else:
             # Convolution
             mixed_qkv = causal_conv1d_update(

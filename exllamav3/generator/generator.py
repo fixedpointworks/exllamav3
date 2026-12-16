@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .sampler import Sampler
 from .visualizer import CacheVisualizer
 import time
-from ..util.device_copy import to_device
+from ..util.device_copy import host_to_device, to_device
 import threading
 from collections import deque
 from ..tokenizer import MMEmbedding
@@ -2443,6 +2443,62 @@ class Generator:
                 remaining = [j for j in remaining if j is not lead_job and j in self.active_jobs]
 
 
+    def _mtp_accepted_rows(self, logit_mapping, accepted_lengths, rewound_jobs, export_states):
+        target_hidden = export_states[-1]
+        groups = {}
+        accepted_idx = 0
+        for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+            if a_idx == b_idx:
+                continue
+            accepted_length = accepted_lengths[accepted_idx]
+            accepted_idx += 1
+
+            # A banned-string rewind invalidated this job's carry; leave it unset so drafting pauses until the
+            # next target forward provides a fresh one, and don't propagate hidden states from the abandoned
+            # window into the draft cache
+            if id(job) in rewound_jobs:
+                continue
+
+            # Position K was drafted from the last target state already. Replace accepted
+            # speculative positions K+1..K+A-1 with the corresponding target-state inputs.
+            if accepted_length > 1:
+                groups.setdefault(accepted_length, []).extend(range(a_idx, b_idx))
+
+            # The next unprocessed token is paired with the preceding target hidden state, and with
+            # anything else the drafter had the target export for that position
+            job.mtp_last_hidden = target_hidden[
+                a_idx:b_idx, accepted_length - 1:accepted_length, :
+            ].clone()
+            job.mtp_last_aux = [
+                s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in export_states[:-1]
+            ]
+
+        return groups
+
+
+    def _mtp_refill(self, groups, batch_ids, block_index, cache_seqlens, target_hidden):
+        for length, rows in groups.items():
+            if rows[-1] - rows[0] + 1 == len(rows):
+                span = slice(rows[0], rows[-1] + 1)
+                ids = batch_ids[span, 1:length].contiguous()
+                blocks = block_index[span]
+                starts = cache_seqlens[span]
+                hidden = target_hidden[span, :length - 1].contiguous()
+            else:
+                idx = torch.tensor(rows, dtype = torch.long)
+                ids = batch_ids[:, 1:length].index_select(0, idx)
+                blocks = block_index.index_select(0, idx)
+                starts = cache_seqlens.index_select(0, idx)
+                hidden = target_hidden[:, :length - 1].index_select(0, host_to_device(idx, target_hidden.device))
+            self.draft_model.prefill(ids, {
+                "attn_mode": "flash_attn",
+                "block_table": blocks,
+                "cache": self.draft_cache,
+                "cache_seqlens": starts + 1,
+                "target_hidden": hidden,
+            })
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
 
         # Get shape of active batch
@@ -3033,42 +3089,8 @@ class Generator:
         # Accept new target_hidden if MTP. MTP draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
         if self.mtp_draft:
-            target_hidden = p_export_states[-1]
-            accepted_idx = 0
-            for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
-                if a_idx == b_idx:
-                    continue
-                accepted_length = accepted_lengths[accepted_idx]
-                accepted_idx += 1
-
-                # A banned-string rewind invalidated this job's carry; leave it unset so drafting pauses until the
-                # next target forward provides a fresh one, and don't propagate hidden states from the abandoned
-                # window into the draft cache
-                if id(job) in rewound_jobs:
-                    continue
-
-                # Position K was drafted from the last target state already. Replace accepted
-                # speculative positions K+1..K+A-1 with the corresponding target-state inputs.
-                if accepted_length > 1:
-                    self.draft_model.prefill(
-                        batch_ids[a_idx:b_idx, 1:accepted_length],
-                        {
-                            "attn_mode": "flash_attn",
-                            "block_table": block_index[a_idx:b_idx],
-                            "cache": self.draft_cache,
-                            "cache_seqlens": p_cache_seqlens[a_idx:b_idx] + 1,
-                            "target_hidden": target_hidden[a_idx:b_idx, :accepted_length - 1, :],
-                        },
-                    )
-
-                # The next unprocessed token is paired with the preceding target hidden state, and with
-                # anything else the drafter had the target export for that position
-                job.mtp_last_hidden = target_hidden[
-                    a_idx:b_idx, accepted_length - 1:accepted_length, :
-                ].clone()
-                job.mtp_last_aux = [
-                    s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in p_export_states[:-1]
-                ]
+            groups = self._mtp_accepted_rows(logit_mapping, accepted_lengths, rewound_jobs, p_export_states)
+            self._mtp_refill(groups, batch_ids, block_index, p_cache_seqlens, p_export_states[-1])
 
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached

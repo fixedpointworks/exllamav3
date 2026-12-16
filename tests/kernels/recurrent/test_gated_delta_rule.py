@@ -443,3 +443,41 @@ def test_rejects_non_contiguous(device, which):
     with pytest.raises(RuntimeError, match = "must be contiguous"):
         ext.cuda_recurrent_gated_delta_rule(t["mixed_qkv"], t["g"], t["beta"], t["state"], t["out"], nk, nv, dk, dv,
                                             None, False)
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("state_dtype", [torch.float, torch.half])
+@torch.inference_mode()
+def test_packed_scan_preserves_segment_states(device, monkeypatch, state_dtype):
+    from types import SimpleNamespace
+    from exllamav3.cache.recurrent_util import prepare_for_recurrence
+    from exllamav3.modules.gated_delta_net_fn import gated_delta_rule as rule
+
+    # Mix two FLA groups with a short recurrent segment and one oversized segment.
+    monkeypatch.setattr(rule, "_scan_sub_range", 128)
+    torch.manual_seed(456)
+    lengths = [63, 2, 65, 129, 64, 35]
+    states = [SimpleNamespace(slot = i // 2, parity = i % 2) for i in [9, 0, 5, 7, 2, 10]]
+    offsets = [0] + torch.tensor(lengths).cumsum(0).tolist()
+    params = {"packed_prefill": offsets, "cache_seqlens": torch.zeros(len(states), dtype = torch.int32)}
+    ids = torch.zeros((1, sum(lengths)), dtype = torch.long)
+    nk, nv, d = 2, 4, 128
+    pool = torch.randn(12, 1, nv, d, d, device = device, dtype = state_dtype) * 0.05
+    ref = pool.clone()
+    for packed in (False, True):
+        params["recurrent_states"] = states[::-1] if packed else states
+        prepare_for_recurrence(ids, params, model = None)
+        slots = params["recurrent_slots_scan"]
+        rows = slots.to(device)
+        convs = [torch.randn(1, n, (2 * nk + nv) * d, device = device, dtype = torch.bfloat16) for n in lengths]
+        g = torch.nn.functional.logsigmoid(torch.randn(1, sum(lengths), nv, device = device))
+        beta = torch.rand_like(g, dtype = torch.bfloat16)
+        inputs = torch.cat(convs, dim = 1) if packed else convs
+        actual = rule.packed_gated_delta_rule(inputs, beta, g, pool, rows, params, nk, nv, d, d, False)
+        for i, (a, b) in enumerate(zip(offsets, offsets[1:])):
+            expected = rule.gated_delta_rule_fn(
+                convs[i], beta[:, a:b], g[:, a:b], ref, rows[i:i + 1], False, True,
+                nk, nv, nk * d, nv * d, d, d, params = {"recurrent_slots_scan": slots[i:i + 1]},
+            )
+            torch.testing.assert_close(actual[:, a:b], expected, rtol = 0.01, atol = 1e-3)
+        torch.testing.assert_close(pool, ref, rtol = 1e-3, atol = 1e-5)

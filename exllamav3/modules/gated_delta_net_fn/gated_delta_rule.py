@@ -1,6 +1,7 @@
 import os
 import torch
 from ...ext import exllamav3_ext as ext
+from ...util.backend import ROCM
 from ...util.tensor import get_for_device, buffered_arange
 
 # The vendored fla chunk kernels (exllamav3.vendor.fla) query the devices and Triton at import, so
@@ -128,6 +129,92 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
             out = torch.empty((1, T) + o.shape[2:], dtype = orig_dtype if cast_fp16 else o.dtype, device = o.device)
         out[:, t0:t1] = o.to(orig_dtype) if cast_fp16 else o
     return out, state if save_state else None
+
+
+def _scan_groups(packed, slots, num_v_heads):
+    # Short segments use the recurrent kernel. Individually oversized segments still
+    # need _chunked_scan to carry their fp32 state across sub-ranges.
+    groups = []
+    indices, offsets = [], [0]
+    for i, (start, end) in enumerate(zip(packed, packed[1:])):
+        n = end - start
+        if n < num_v_heads or (_scan_sub_range > 0 and n > _scan_sub_range):
+            continue
+        if _scan_sub_range > 0 and offsets[-1] + n > _scan_sub_range:
+            groups.append((indices, offsets))
+            indices, offsets = [], [0]
+        indices.append(i)
+        offsets.append(offsets[-1] + n)
+    groups.append((indices, offsets))
+
+    # Build the chunk map on the host once per forward, avoiding a device sync per layer.
+    for indices, offsets in groups:
+        if len(indices) < 2:
+            continue
+        from ...vendor.fla.index import prepare_chunk_indices
+        cu = torch.tensor(offsets, dtype = torch.int32)
+        yield dict(indices = indices, lengths = cu.diff().tolist(), cu = cu,
+                   chunks = prepare_chunk_indices(cu, 64), slots = slots[indices].long())
+
+
+def _scan_group(plan, packed, convs, beta, g, pool, num_k_heads, k_head_dim, v_head_dim):
+    from ...vendor.fla import chunk_gated_delta_rule
+
+    indices = plan["indices"]
+    slots = get_for_device(plan, "slots", beta.device)
+    k_dim = num_k_heads * k_head_dim
+    num_v_heads = beta.shape[-1]
+
+    def select(t):
+        if len(indices) == len(packed) - 1:
+            return t
+        return torch.cat([t[:, packed[i]:packed[i + 1]] for i in indices], dim = 1)
+
+    qkv = select(convs) if isinstance(convs, torch.Tensor) else torch.cat([convs[i] for i in indices], dim = 1)
+    q, k, v = torch.split(qkv, [k_dim, k_dim, num_v_heads * v_head_dim], dim = -1)
+    out, state = chunk_gated_delta_rule(
+        q.view(1, -1, num_k_heads, k_head_dim), k.view(1, -1, num_k_heads, k_head_dim),
+        v.view(1, -1, num_v_heads, v_head_dim), g = select(g), beta = select(beta),
+        initial_state = pool.index_select(0, slots).float(), output_final_state = True,
+        use_qk_l2norm_in_kernel = True, cu_seqlens = get_for_device(plan, "cu", beta.device),
+        chunk_indices = get_for_device(plan, "chunks", beta.device),
+    )
+    pool.index_copy_(0, slots, state.to(pool.dtype))
+    return out
+
+
+def packed_gated_delta_rule(convs, beta, g, recurrent_state, slots_scan, params, num_k_heads, num_v_heads,
+                            k_head_dim, v_head_dim, channelwise_g):
+    packed = params["packed_prefill"]
+    slots_cpu = get_for_device(params, "recurrent_slots_scan", "cpu", None)
+    outs = [None] * (len(packed) - 1)
+    if not ROCM and not channelwise_g and recurrent_state is not None and len(outs) > 1:
+        plans = params["packed_recurrent"].setdefault("scan_groups", {})
+        if num_v_heads not in plans:
+            plans[num_v_heads] = list(_scan_groups(packed, slots_cpu, num_v_heads))
+        for plan in plans[num_v_heads]:
+            out = _scan_group(
+                plan, packed, convs, beta, g, recurrent_state[:, 0], num_k_heads, k_head_dim, v_head_dim,
+            )
+            if len(plan["indices"]) == len(outs):
+                return out
+            for i, part in zip(plan["indices"], out.split(plan["lengths"], dim = 1)):
+                outs[i] = part
+
+    for i, (start, end) in enumerate(zip(packed, packed[1:])):
+        if outs[i] is not None:
+            continue
+        conv = convs[:, start:end] if isinstance(convs, torch.Tensor) else convs[i]
+        outs[i] = gated_delta_rule_fn(
+            mixed_qkv = conv, beta = beta[:, start:end].contiguous(), g = g[:, start:end].contiguous(),
+            recurrent_state = recurrent_state, recurrent_slots = None if slots_scan is None else slots_scan[i:i + 1],
+            history = False, save_state = recurrent_state is not None,
+            num_k_heads = num_k_heads, num_v_heads = num_v_heads,
+            k_dim = num_k_heads * k_head_dim, v_dim = num_v_heads * v_head_dim,
+            k_head_dim = k_head_dim, v_head_dim = v_head_dim, channelwise_g = channelwise_g,
+            params = {} if slots_cpu is None else {"recurrent_slots_scan": slots_cpu[i:i + 1]},
+        )
+    return outs[0] if len(outs) == 1 else torch.cat(outs, dim = 1)
 
 
 def gated_delta_rule_fn(

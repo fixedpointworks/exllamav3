@@ -29,6 +29,8 @@ def _causal_conv1d_tm_stream_k4_kernel(
     has_bias: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_S: tl.constexpr,
+    offsets = None,
+    blocks = None,
 ):
     """Streaming register-shift depthwise conv1d + SiLU for token-major (bsz, seq, dim)
     input/output with conv_kernel_size == 4: reads each element of x exactly once with
@@ -36,6 +38,16 @@ def _causal_conv1d_tm_stream_k4_kernel(
     pid_b = tl.program_id(0)
     pid_d = tl.program_id(1)
     pid_s = tl.program_id(2)
+    if offsets is not None:
+        pid_b = tl.load(blocks + pid_s * 2)
+        pid_s = tl.load(blocks + pid_s * 2 + 1)
+        start = tl.load(offsets + pid_b)
+        seq_len = tl.load(offsets + pid_b + 1) - start
+        x += start.to(tl.int64) * dim
+        out += start.to(tl.int64) * dim
+    else:
+        x += pid_b.to(tl.int64) * seq_len * dim
+        out += pid_b.to(tl.int64) * seq_len * dim
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = offs_d < dim
@@ -54,8 +66,8 @@ def _causal_conv1d_tm_stream_k4_kernel(
     else:
         b = tl.zeros((BLOCK_D,), dtype = tl.float32)
 
-    x_b = x + pid_b.to(tl.int64) * seq_len * dim + offs_d
-    o_b = out + pid_b.to(tl.int64) * seq_len * dim + offs_d
+    x_b = x + offs_d
+    o_b = out + offs_d
 
     if pid_s == 0:
         slot = tl.load(slots + pid_b)
@@ -289,6 +301,7 @@ def _causal_conv1d_update_slotted_state_kernel(
     token_major: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_STATE: tl.constexpr,
+    offsets = None,
 ):
     pid_b = tl.program_id(0)
     pid_d = tl.program_id(1)
@@ -300,6 +313,11 @@ def _causal_conv1d_update_slotted_state_kernel(
     mask_d = offs_d < dim
     mask_state = offs_state < state_size
     b64 = pid_b.to(tl.int64)
+    if offsets is not None:
+        start = tl.load(offsets + pid_b)
+        seq_len = tl.load(offsets + pid_b + 1) - start
+        x += start.to(tl.int64) * dim
+        b64 = 0
     st_row = (slot.to(tl.int64) * dim + offs_d[:, None]) * state_size
 
     history_write_size = tl.where(state_size < conv_kernel_size + seq_len, state_size, conv_kernel_size + seq_len)
@@ -342,6 +360,32 @@ def _causal_conv1d_update_slotted_state_kernel(
         new_state,
         mask = mask_d[:, None] & mask_state[None, :] & valid_state[None, :],
     )
+
+
+def packed_conv1d_k4(x, conv_state, slots, weight, bias, params):
+    """Token-major prefill. Each block reads only its segment and its own slot's history."""
+    packed = params["packed_prefill"]
+    plan = params["packed_recurrent"]
+    if "conv_offsets" not in plan:
+        from ...vendor.fla.index import prepare_chunk_indices
+        offsets = torch.tensor(packed, dtype = torch.int32)
+        plan["conv_offsets"] = offsets
+        plan["conv_blocks"] = prepare_chunk_indices(offsets, 64)
+    offsets = get_for_device(plan, "conv_offsets", x.device)
+    blocks = get_for_device(plan, "conv_blocks", x.device)
+    _, seq, dim = x.shape
+    size = conv_state.shape[-1]
+    out = torch.empty_like(x, dtype = torch.bfloat16)
+    with torch.cuda.device(x.device):
+        _causal_conv1d_tm_stream_k4_kernel[(1, triton.cdiv(dim, 256), len(blocks))](
+            x, conv_state, slots, weight, bias if bias is not None else weight, out,
+            dim, seq, size, bias is not None, 256, 64, offsets, blocks, num_warps = 4,
+        )
+        _causal_conv1d_update_slotted_state_kernel[(len(packed) - 1, triton.cdiv(dim, 64))](
+            x, conv_state, slots, dim, seq, size, 4, False, True,
+            64, triton.next_power_of_2(size), offsets, num_warps = 4,
+        )
+    return out
 
 
 def causal_conv1d_update_slotted_triton(

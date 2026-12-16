@@ -370,3 +370,32 @@ def test_embedding_deepstack_layer_mismatch_and_pass2_overlap_rejected():
     assert packed_calls == []
     assert rect_calls == []
     assert je._finished == [("solo", 0, 300)]
+
+
+def test_mtp_refill_preserves_compact_rows_across_rewind_and_mixed_acceptance():
+    calls = []
+    g = Generator.__new__(Generator)
+    jobs = [SimpleNamespace(mtp_last_hidden = None, mtp_last_aux = None) for _ in range(6)]
+    g.active_jobs = jobs
+    g.draft_cache = object()
+    g.draft_model = SimpleNamespace(prefill = lambda ids, params: calls.append((ids, params)))
+    ids = torch.arange(24).view(6, 4)
+    blocks = torch.arange(12, dtype = torch.int32).view(6, 2)
+    starts = torch.tensor([254, 6, 50, 90, 40, 12], dtype = torch.int32)
+    hidden = torch.arange(72).view(6, 4, 3)
+
+    # One pending job, a two-row job, a rewind, and a job with no accepted draft.
+    groups = g._mtp_accepted_rows([0, 1, 1, 3, 4, 5, 6], [4, 2, 4, 1, 4], {id(jobs[3])}, [ids, hidden])
+    g._mtp_refill(groups, ids, blocks, starts, hidden)
+    assert sorted(tokens.shape[1] for tokens, _ in calls) == [1, 3]
+    for tokens, params in calls:
+        length = tokens.shape[1]
+        rows = {3: [0, 5], 1: [1, 2]}[length]
+        assert torch.equal(tokens, ids[rows, 1:length + 1])
+        assert torch.equal(params["target_hidden"], hidden[rows, :length])
+        assert torch.equal(params["block_table"], blocks[rows])
+        assert torch.equal(params["cache_seqlens"], starts[rows] + 1)
+    assert jobs[1].mtp_last_hidden is jobs[3].mtp_last_hidden is None
+    assert torch.equal(jobs[2].mtp_last_hidden, hidden[1:3, 1:2])
+    assert torch.equal(jobs[4].mtp_last_hidden, hidden[4:5, :1])
+    assert torch.equal(jobs[5].mtp_last_aux[0], ids[5:6, 3:4])

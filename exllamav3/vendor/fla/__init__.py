@@ -6,7 +6,7 @@ rule, KDA and simple GLA chunk recurrences), without autograd, backward kernels,
 parallelism, in-kernel gate activation or the fla backend dispatch. The kernel sources are
 verbatim apart from import paths; the three entry points below replace fla's autograd wrappers.
 
-Inputs are `[B, T, H, K]` / `[B, T, HV, V]`, equal-length sequences only (no cu_seqlens).
+Inputs are `[B, T, H, K]` / `[B, T, HV, V]`, with optional packed sequences for the gated delta rule.
 """
 from __future__ import annotations
 import torch
@@ -37,10 +37,13 @@ def chunk_gated_delta_rule(
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
     chunk_size: int = 64,
+    cu_seqlens: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Chunked gated delta rule (Gated DeltaNet prefill).
 
+    For packed inputs B = 1 and the state batch dimension is len(cu_seqlens) - 1.
     q, k: [B, T, H, K]; v: [B, T, HV, V] (HV a multiple of H); g: [B, T, HV] log-space decay;
     beta: [B, T, HV] post-sigmoid; initial_state: [B, HV, K, V] fp32 or None.
     Returns (o [B, T, HV, V] in q's dtype, final_state [B, HV, K, V] fp32 or None).
@@ -54,16 +57,18 @@ def chunk_gated_delta_rule(
     if use_qk_l2norm_in_kernel:
         q, _ = l2norm_fwd(q, return_rstd = False)
         k, _ = l2norm_fwd(k, return_rstd = False)
-    g = chunk_local_cumsum(g, chunk_size = chunk_size, scale = RCP_LN2)
+    packed = dict(cu_seqlens = cu_seqlens, chunk_indices = chunk_indices)
+    g = chunk_local_cumsum(g, chunk_size = chunk_size, scale = RCP_LN2, **packed)
     # WY representation: fused kkt + solve_tril + recompute_w_u. u is the new v
-    w, u, _ = chunk_gated_delta_rule_fwd_intra(k = k, v = v, g = g, beta = beta, chunk_size = chunk_size)
+    w, u, _ = chunk_gated_delta_rule_fwd_intra(k = k, v = v, g = g, beta = beta, chunk_size = chunk_size, **packed)
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k = k, w = w, u = u, g = g,
         initial_state = initial_state,
         output_final_state = output_final_state,
         chunk_size = chunk_size,
+        **packed,
     )
-    o = chunk_fwd_o(q = q, k = k, v = v_new, h = h, g = g, scale = scale, chunk_size = chunk_size)
+    o = chunk_fwd_o(q = q, k = k, v = v_new, h = h, g = g, scale = scale, chunk_size = chunk_size, **packed)
     return o.to(q.dtype), final_state
 
 
