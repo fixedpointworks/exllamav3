@@ -2055,6 +2055,9 @@ class Generator:
         dm = self.draft_model
         if dm:
             params.update(dm.draft_verifier_params)
+            if dm.caps.get("reuse_target_input_embedding"):
+                params["export_input_embedding"] = True
+                params["export_input_embedding_dtype"] = torch.half
         reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
         to_output = reads_norm or (self.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache")))
         if to_output:
@@ -2089,10 +2092,13 @@ class Generator:
                 if first_rs is not None and first_rs.draft is not None
                 else None
             )
+            exported = params.pop("exported_input_embedding", None)
+            draft_emb = exported[1] if exported is not None and exported[0] is batch_ids else None
             dm.prefill(
                 input_ids = batch_ids,
                 params = {
                     "target_hidden": shifted_hidden,
+                    "draft_embedding": draft_emb,
                     "attn_mode": "flash_attn",
                     "block_table": block_table,
                     "cache": self.draft_cache,
@@ -2170,6 +2176,9 @@ class Generator:
         dm = self.draft_model
         if dm:
             params.update(dm.draft_verifier_params)
+            if dm.caps.get("reuse_target_input_embedding"):
+                params["export_input_embedding"] = True
+                params["export_input_embedding_dtype"] = torch.half
         reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
         to_output = reads_norm or (self.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache")))
         if to_output:
@@ -2204,10 +2213,13 @@ class Generator:
                 if first_rs is not None and first_rs.draft is not None
                 else None
             )
+            exported = params.pop("exported_input_embedding", None)
+            draft_emb = exported[1] if exported is not None and exported[0] is batch_ids else None
             dm.prefill(
                 input_ids = batch_ids,
                 params = {
                     "target_hidden": shifted_hidden,
+                    "draft_embedding": draft_emb,
                     "attn_mode": "flash_attn",
                     "block_table": block_table,
                     "cache": self.draft_cache,

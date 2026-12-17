@@ -831,3 +831,29 @@ def test_hc_pending_pointer_mismatch_warns_once(device, R, monkeypatch):
     rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert len(rt_warns) == 1
     assert "hc_pending" in str(rt_warns[0].message)
+
+
+def test_gr_mix_triton_noncontiguous_upx_h(device):
+    from exllamav3.modules.gated_residual_triton import gr_mix_triton
+
+    torch.manual_seed(77)
+    R, H, D, rank = 128, 4, 256, 64
+    proj_m = rank + H
+    Mpad = ((proj_m + 15) // 16) * 16
+    s3 = torch.randn(R, H, D, device = device, dtype = torch.float)
+    w_h = torch.randn(H, D, device = device, dtype = torch.half)
+    proj_h = torch.randn(Mpad, H * D, device = device, dtype = torch.half)
+    upx_contig = torch.randn(H, D // 4, rank, 4, device = device, dtype = torch.half)
+    # Construct a valid non-contiguous view with identical values (strided along last dim)
+    padded = torch.empty(H, D // 4, rank, 8, device = device, dtype = torch.half)
+    padded[..., ::2] = upx_contig
+    padded[..., 1::2] = 123.0
+    upx_strided = padded[..., ::2]
+    assert not upx_strided.is_contiguous()
+
+    s_a, s_b = s3.clone(), s3.clone()
+    post_a, mixed_a = gr_mix_triton(s_a, w_h, proj_h, upx_contig, 1e-6, rank, proj_m, True)
+    post_b, mixed_b = gr_mix_triton(s_b, w_h, proj_h, upx_strided, 1e-6, rank, proj_m, True)
+    assert torch.equal(s_a, s_b)
+    assert torch.equal(post_a, post_b)
+    assert torch.equal(mixed_a, mixed_b)

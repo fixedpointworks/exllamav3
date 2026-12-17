@@ -1791,6 +1791,9 @@ class Job:
                 dm = gen.draft_model
                 if dm:
                     params.update(dm.draft_verifier_params)
+                    if dm.caps.get("reuse_target_input_embedding"):
+                        params["export_input_embedding"] = True
+                        params["export_input_embedding_dtype"] = torch.half
                 # MTP needs the target's post-final-norm state for every prompt token. Normal prefill stops at the
                 # last cache-writing layer, before final norm. (A drafter fed the last decoder layer's output takes
                 # the regular prefill, which runs through that layer; one that shares the target's cache but
@@ -2076,10 +2079,13 @@ class Job:
                 self.mtp_last_hidden = seq.mtp_carry_hidden
             else:
                 shifted_hidden = None
+            exported = params.pop("exported_input_embedding", None)
+            draft_emb = exported[1] if exported is not None and exported[0] is prefill_ids else None
             self.generator.draft_model.prefill(
                 input_ids = prefill_ids,
                 params = {
                     "target_hidden": shifted_hidden,
+                    "draft_embedding": draft_emb,
                     "attn_mode": "flash_attn",
                     "block_table": params["block_table"],
                     "cache": self.generator.draft_cache,

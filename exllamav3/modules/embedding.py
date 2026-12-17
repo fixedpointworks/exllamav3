@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from ..model.config import Config
 from ..util.tensor import to2
+from ..util.device_copy import to_device
 from ..ext import exllamav3_ext as ext
 from . import Module
 from .row_table import RowTable
@@ -182,6 +183,36 @@ class Embedding(Module):
     def weights_numel(self):
         return self._numel
         
+    def _can_export_embedding(self, actual_dtype: torch.dtype, export_dtype: torch.dtype | None) -> bool:
+        if self.normalize or self.multiplier != 1.0:
+            return False
+        return (
+            export_dtype is None
+            or export_dtype == actual_dtype
+            or (export_dtype == torch.half and actual_dtype == torch.float)
+        )
+
+    @staticmethod
+    def _copy_contiguous_span(
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        out_dev: torch.device,
+        out_dtype: torch.dtype,
+    ):
+        if src.shape != dst.shape:
+            raise RuntimeError(
+                f"Indexed embedding shape mismatch: expected {tuple(dst.shape)}, got {tuple(src.shape)}"
+            )
+        if out_dev.type == "cuda":
+            if src.device.type == "cuda" and src.device != out_dev:
+                src = to_device(src, out_dev)
+            if src.device == out_dev or src.dtype == out_dtype:
+                dst.copy_(src, non_blocking = True)
+            else:
+                dst.copy_(src.to(out_dev, non_blocking = True).to(out_dtype))
+        else:
+            dst.copy_(src)
+
     @override
     def forward(
         self,
@@ -218,8 +249,9 @@ class Embedding(Module):
         if indexed_emb and use_indexed_emb:
             from ..architecture.qwen3_vl import get_hot_gpu_emb
             bsz, seq_len = input_ids.shape
-            # Assemble combined_emb directly on GPU when hot visual embeddings are already on device
-            # (embed_tokens itself prefers CPU, so assembling on CPU would force D2H + fp32 H2D of all image tokens).
+            # Assemble combined_emb directly on GPU when hot visual embeddings or a downstream CUDA
+            # module device is available (embed_tokens itself prefers CPU, so assembling on CPU would
+            # force single-threaded CPU gather/scatter + fp32 H2D of all image tokens).
             out_dev = torch.device(self.device) if self.device is not None else torch.device("cpu")
             if out_dev.type == "cpu":
                 for ie, act in zip(indexed_emb, indexed_act):
@@ -228,6 +260,10 @@ class Embedding(Module):
                         if hot_entry is not None:
                             out_dev = hot_entry[0].device
                             break
+            if out_dev.type == "cpu":
+                next_dev = params.get("_next_module_device")
+                if next_dev is not None and next_dev.type == "cuda":
+                    out_dev = next_dev
             combined_emb = torch.empty((bsz, seq_len, self.hidden_size), device = out_dev, dtype = out_dtype)
 
             # Prepare deepstack embedding tensors
@@ -281,12 +317,34 @@ class Embedding(Module):
                     hot_gpu = None
                     if hasattr(ie, "ensure_cpu_ready"):
                         ie.ensure_cpu_ready()
+                cpu_ids = input_ids.device.type == "cpu"
                 for i in range(bsz):
                     pos = im[i].nonzero(as_tuple = True)[0]
-                    if pos.numel() == 0:
+                    n_pos = pos.numel()
+                    if n_pos == 0:
                         continue
                     indexed_ids_row = input_ids[i].index_select(0, pos) - ie.first_index
-                    if out_dev.type == "cuda":
+                    contiguous = False
+                    if cpu_ids:
+                        p0 = int(pos[0])
+                        s0 = int(indexed_ids_row[0])
+                        contiguous = (
+                            int(pos[-1]) - p0 + 1 == n_pos
+                            and int(indexed_ids_row[-1]) - s0 + 1 == n_pos
+                            and (n_pos <= 1 or bool((indexed_ids_row[1:] - indexed_ids_row[:-1] == 1).all()))
+                        )
+                    if contiguous:
+                        src = (hot_gpu if hot_gpu is not None else ie.embeddings)[s0 : s0 + n_pos]
+                        self._copy_contiguous_span(combined_emb[i, p0 : p0 + n_pos], src, out_dev, out_dtype)
+                        if ie.deepstack_embeddings is not None:
+                            for layer, de in enumerate(ie.deepstack_embeddings):
+                                self._copy_contiguous_span(
+                                    deepstack_emb[layer][i, p0 : p0 + n_pos],
+                                    de[s0 : s0 + n_pos],
+                                    out_dev,
+                                    out_dtype,
+                                )
+                    elif out_dev.type == "cuda":
                         pos_dev = pos.to(out_dev, non_blocking = True)
                         if hot_gpu is not None:
                             src = hot_gpu.index_select(0, indexed_ids_row.to(out_dev, non_blocking = True))
@@ -308,6 +366,16 @@ class Embedding(Module):
             # Save deepstack embeddings to params
             if deepstack_emb is not None:
                 params["deepstack_emb"] = deepstack_emb
+
+            if params.get("export_input_embedding"):
+                exp_dtype = params.get("export_input_embedding_dtype")
+                if self._can_export_embedding(combined_emb.dtype, exp_dtype):
+                    exported = (
+                        combined_emb.to(exp_dtype)
+                        if (exp_dtype is not None and combined_emb.dtype != exp_dtype)
+                        else combined_emb.clone()
+                    )
+                    params["exported_input_embedding"] = (input_ids, exported)
 
             return combined_emb
 
@@ -338,6 +406,21 @@ class Embedding(Module):
                     self._pinned_staging[key] = buf
                 buf.copy_(x)
                 x = buf
+            if params.get("export_input_embedding"):
+                exp_dtype = params.get("export_input_embedding_dtype")
+                if self._can_export_embedding(x.dtype, exp_dtype):
+                    next_dev = params.get("_next_module_device")
+                    if x.device.type == "cpu" and next_dev is not None and next_dev.type == "cuda":
+                        exported = x.to(next_dev, non_blocking = True)
+                        if exp_dtype is not None and exported.dtype != exp_dtype:
+                            exported = exported.to(exp_dtype)
+                    else:
+                        exported = (
+                            x.to(exp_dtype)
+                            if (exp_dtype is not None and x.dtype != exp_dtype)
+                            else x.clone()
+                        )
+                    params["exported_input_embedding"] = (input_ids, exported)
             return x
 
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:

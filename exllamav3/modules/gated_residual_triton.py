@@ -298,9 +298,8 @@ def gr_mix_triton(
         rmr_buf = _ws(dev, (sub, H), torch.float)
         t_buf_full = _ws(dev, (sub, rank), torch.half)
 
-        # Unpack upx_h (H, D // 4, RANK, 4) -> transient coalesced up_t (H, RANK, D) once for all slabs
-        up_t = _ws(dev, (H, rank, D), torch.half)
-        up_t.copy_(upx_h.permute(0, 2, 1, 3).reshape(H, rank, D))
+        # Unpack upx_h (H, D // 4, RANK, 4) -> contiguous up_t (H, RANK, D) once for all slabs
+        up_t = upx_h.permute(0, 2, 1, 3).reshape(H, rank, D).contiguous()
 
         y_dtype_key = y_prev.dtype if has_apply else torch.float
 

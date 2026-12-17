@@ -218,6 +218,12 @@ class Qwen3_5MTPModel(Model):
         self.draft_verifier_params.update({
             "export_state_norm_keys": {target_norm.key},
         })
+        self.caps["reuse_target_input_embedding"] = (
+            not getattr(target, "loaded_tp", False)
+            and target_embed.out_dtype in (None, torch.float, torch.half)
+            and not target_embed.normalize
+            and target_embed.multiplier == 1.0
+        )
 
 
     def default_load_shape_dtype(self, chunk_size):

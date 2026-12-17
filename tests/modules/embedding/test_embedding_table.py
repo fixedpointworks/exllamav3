@@ -415,3 +415,106 @@ def test_kernel_ngram_dequant_empty():
         ext.ngram_dequant(packed[:0].int(), 2, None, None, buf[8:8].view(0, ROW_DIM), False)
     torch.cuda.synchronize(DEV)
     assert torch.ones(8, device = DEV).sum().item() == 8
+
+
+def test_indexed_embedding_contiguous_and_export():
+    from exllamav3.architecture.qwen3_vl import _put_hot_gpu_emb
+
+    hidden = 16
+    gen = torch.Generator().manual_seed(42)
+    weight = torch.randn((64, hidden), generator = gen, dtype = torch.half)
+    weight[5] = 1.001953125
+
+    def make_emb(out_dtype):
+        m = Embedding(None, KEY, 64, hidden, out_dtype = out_dtype)
+        m.embedding = torch.nn.Embedding(64, hidden, dtype = torch.half)
+        m.embedding.weight.data.copy_(weight)
+        m.device = torch.device("cpu")
+        return m
+
+    img0 = torch.randn((10, hidden), generator = gen, dtype = torch.float)
+    ds0 = [torch.randn((10, hidden), generator = gen, dtype = torch.float)]
+    img1 = torch.randn((8, hidden), generator = gen, dtype = torch.float)
+    ds1 = [torch.randn((8, hidden), generator = gen, dtype = torch.float)]
+    ie0 = SimpleNamespace(embeddings = img0, first_index = FIRST_MM_EMBEDDING_INDEX, mm_length = 10, deepstack_embeddings = ds0)
+    ie1 = SimpleNamespace(embeddings = img1, first_index = FIRST_MM_EMBEDDING_INDEX + 100, mm_length = 8, deepstack_embeddings = ds1)
+    ev = torch.cuda.Event()
+    ev.record()
+    _put_hot_gpu_emb(ie1, img1.to(DEV), ev)
+
+    # Row 0: contiguous mid-image slice (s0=3) of cold ie0 + contiguous hot ie1
+    # Row 1: repeated / non-contiguous tokens from ie0 (gather/scatter fallback)
+    ids = torch.tensor([
+        [5, FIRST_MM_EMBEDDING_INDEX + 3, FIRST_MM_EMBEDDING_INDEX + 4, FIRST_MM_EMBEDDING_INDEX + 5,
+         FIRST_MM_EMBEDDING_INDEX + 100, FIRST_MM_EMBEDDING_INDEX + 101, 7],
+        [2, FIRST_MM_EMBEDDING_INDEX + 8, FIRST_MM_EMBEDDING_INDEX + 1, FIRST_MM_EMBEDDING_INDEX + 8,
+         9, FIRST_MM_EMBEDDING_INDEX + 0, 3],
+    ], dtype = torch.long)
+
+    emb_fp32 = make_emb(torch.float)
+    ref_out = torch.empty((2, 7, hidden), dtype = torch.float)
+    ref_ds = torch.zeros((2, 7, hidden), dtype = torch.float)
+    for r in range(2):
+        for c in range(7):
+            tid = int(ids[r, c])
+            if tid < FIRST_MM_EMBEDDING_INDEX:
+                ref_out[r, c] = weight[tid].float()
+            elif tid < FIRST_MM_EMBEDDING_INDEX + 100:
+                ref_out[r, c] = img0[tid - FIRST_MM_EMBEDDING_INDEX]
+                ref_ds[r, c] = ds0[0][tid - FIRST_MM_EMBEDDING_INDEX]
+            else:
+                ref_out[r, c] = img1[tid - FIRST_MM_EMBEDDING_INDEX - 100]
+                ref_ds[r, c] = ds1[0][tid - FIRST_MM_EMBEDDING_INDEX - 100]
+
+    # CPU assembly
+    p_cpu = {"indexed_embeddings": [ie0]}
+    ids_cpu_only = ids.clone()
+    ids_cpu_only[0, 4:6] = 4
+    out_cpu = emb_fp32.forward(ids_cpu_only, p_cpu)
+    assert out_cpu.device.type == "cpu"
+    assert torch.equal(out_cpu[0, 1:4], img0[3:6])
+    assert torch.equal(p_cpu["deepstack_emb"][0][0, 1:4], ds0[0][3:6])
+
+    # GPU assembly via _next_module_device + export_input_embedding reuse
+    p_gpu = {
+        "indexed_embeddings": [ie0, ie1],
+        "_next_module_device": DEV,
+        "export_input_embedding": True,
+        "export_input_embedding_dtype": torch.half,
+    }
+    out_gpu = emb_fp32.forward(ids, p_gpu)
+    assert out_gpu.device == DEV
+    assert torch.equal(out_gpu.cpu(), ref_out)
+    assert torch.equal(p_gpu["deepstack_emb"][0].cpu(), ref_ds)
+
+    exp_ids, exp_t = p_gpu["exported_input_embedding"]
+    assert exp_ids is ids and exp_t.device == DEV and exp_t.dtype == torch.half
+    direct_half = emb_fp32.forward(ids, {"indexed_embeddings": [ie0, ie1], "_next_module_device": DEV}, out_dtype = torch.half)
+    assert torch.equal(exp_t, direct_half)
+    reused = emb_fp32.forward(ids, {"indexed_embeddings": [ie0, ie1], "draft_embedding": exp_t}, out_dtype = torch.half)
+    assert torch.equal(reused, direct_half)
+    # Different tensor with identical shape must fail identity check
+    assert exp_ids is not ids.clone()
+
+    # Broadcast shape mismatch in contiguous span must fail fast
+    bad_ie = SimpleNamespace(
+        embeddings = torch.tensor([[4.0], [5.0]], dtype = torch.float),
+        first_index = FIRST_MM_EMBEDDING_INDEX + 200,
+        mm_length = 2,
+        deepstack_embeddings = None,
+    )
+    bad_ids = torch.tensor([[FIRST_MM_EMBEDDING_INDEX + 200, FIRST_MM_EMBEDDING_INDEX + 201]], dtype = torch.long)
+    with pytest.raises(RuntimeError, match = "shape mismatch"):
+        emb_fp32.forward(bad_ids, {"indexed_embeddings": [bad_ie], "_next_module_device": DEV})
+
+    # BF16 target embedding must refuse FP16 export to avoid double-rounding (1.001953125 -> 1.0)
+    emb_bf16 = make_emb(torch.bfloat16)
+    p_bf16 = {
+        "_next_module_device": DEV,
+        "export_input_embedding": True,
+        "export_input_embedding_dtype": torch.half,
+    }
+    emb_bf16.forward(torch.tensor([[5]], dtype = torch.long), p_bf16)
+    assert "exported_input_embedding" not in p_bf16
+    direct_bf16_half = emb_bf16.forward(torch.tensor([[5]], dtype = torch.long), {}, out_dtype = torch.half)
+    assert float(direct_bf16_half[0, 0, 0]) == 1.001953125

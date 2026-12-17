@@ -602,7 +602,16 @@ class Model_LSMixin(ABC):
                     type(nxt) is TransformerBlock and nxt.device == module.device and
                     "forward" not in nxt.__dict__
                 )
-                x = module.forward(x, params)
+                if i == 0:
+                    nxt_dev = nxt.device if nxt is not None else None
+                    if nxt_dev is not None and torch.device(nxt_dev).type == "cuda":
+                        params["_next_module_device"] = torch.device(nxt_dev)
+                    try:
+                        x = module.forward(x, params)
+                    finally:
+                        params.pop("_next_module_device", None)
+                else:
+                    x = module.forward(x, params)
             params.pop("resid_defer", None)
             pending = params.pop("resid_pending", None)
             if pending is not None:
@@ -629,7 +638,16 @@ class Model_LSMixin(ABC):
                 type(nxt) is TransformerBlock and nxt.device == module.device and
                 "forward" not in nxt.__dict__
             )
-            x = module.forward(x, params)
+            if i == 0:
+                nxt_dev = nxt.device if nxt is not None else None
+                if nxt_dev is not None and torch.device(nxt_dev).type == "cuda":
+                    params["_next_module_device"] = torch.device(nxt_dev)
+                try:
+                    x = module.forward(x, params)
+                finally:
+                    params.pop("_next_module_device", None)
+            else:
+                x = module.forward(x, params)
         return x
 
 
