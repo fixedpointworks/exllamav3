@@ -893,15 +893,39 @@ def test_prefill_graph_boundaries_preserve_deferred_residuals(device):
             x = site.apply_(x, y + slot.half(), post, None, params)
         return x
 
-    for row in (2, 1, 0, 3, 1):
-        x = torch.randn(1, 4096, 4, 256, device = device)
+    # Fail before the first residual allocation. A shorter request must stay
+    # eager until a full capture succeeds, even after its own warmup.
+    def interrupted(x, params, start, end, prefill):
+        if start == 4:
+            x.zero_()
+            raise torch.OutOfMemoryError("Interrupted prefill capture")
+        return forward(x, params, start, end, prefill)
+
+    slots = dict(recurrent_states = [object()], recurrent_slots = torch.tensor([0]),
+                 recurrent_slots_scan = torch.tensor([0]))
+    full = torch.randn(1, 4096, 4, 256, device = device)
+    for _ in range(2):
+        graphs.run(forward, full.clone(), slots.copy(), len(modules))
+    with pytest.raises(torch.OutOfMemoryError, match = "Interrupted prefill capture"):
+        graphs.run(interrupted, full.clone(), slots.copy(), len(modules))
+    for _ in range(3):
+        short = full[:, :256].clone()
+        ref = forward(short.clone(), slots.copy(), 0, len(modules), False)
+        assert torch.equal(graphs.run(interrupted, short, slots.copy(), len(modules)), ref)
+
+    # Interleave exact-length views, including a partial tile. Each replay
+    # consumes a different slot and must return only its own residual rows.
+    lengths = [4096, 256, 4096, 523, 4096, 256, 523, 256, 523, 4096, 523, 256]
+    for step, length in enumerate(lengths):
+        row = step % 4
+        x = torch.randn(1, length, 4, 256, device = device)
         params = dict(recurrent_states = [object()], recurrent_slots = torch.tensor([row // 2]),
                       recurrent_slots_scan = torch.tensor([row]))
         ref = forward(x.clone(), params.copy(), 0, len(modules), False)
         actual = graphs.run(forward, x, params, len(modules))
         assert torch.equal(actual, ref)
         assert "hc_pending" not in params
-    assert len(graphs.graphs) == 2
+    assert {n: len(spans) for n, (spans, _) in graphs.graphs.items()} == {4096: 2, 256: 2, 523: 2}
 
     # Both the first captured block and the last deferred handoff are required.
     mixer.tiled = False

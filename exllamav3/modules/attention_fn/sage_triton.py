@@ -7,6 +7,7 @@ import triton.language as tl
 
 from .common import AttnArgs
 from .smem import device_capability
+from ...ext import exllamav3_ext as ext
 from ...util.backend import ROCM
 
 _LOG2E = 1.4426950408889634
@@ -319,9 +320,9 @@ def _sage_attn_d72_kernel(
 
 def fn_triton_sage_attn_nocache(args: AttnArgs) -> torch.Tensor | None:
     """
-    Cache-less non-causal Triton SageAttention (per-row INT8 Q, smooth per-block INT8 K,
+    Cache-less non-causal SageAttention (per-row INT8 Q, smooth per-block INT8 K,
     two-level FP16-accumulated PV) specialized for head_dim=72 vision self-attention on
-    CUDA sm_80+. Splits d=72 into 64+32 (QK) and 64+16 (PV) to avoid 72->128 padding.
+    CUDA sm_80+. Use a native attention tile on Ada for aligned images and Triton otherwise.
     """
     if (
         not _VISION_SAGE_ATTN or
@@ -393,15 +394,26 @@ def fn_triton_sage_attn_nocache(args: AttnArgs) -> torch.Tensor | None:
         del k_mean
 
         v_head_max = v_blk_max.amax(dim = 1)
+        del v_blk_max
+        o = torch.empty_like(q)
+        if (
+            cap == (8, 9) and BH <= 65535 and S * H * D <= 0x7fffffff and
+            v.is_contiguous() and v.data_ptr() % 16 == 0 and o.is_contiguous()
+        ):
+            ext.sage_attn_d72(
+                q_hi, q_lo, qs, k_hi, k_lo, ks, v_head_max, v, o,
+                args.sm_scale * _LOG2E, _PV_SAFE_V_MAX,
+            )
+            return o
+
         pv_scale = torch.where(
             v_head_max > _PV_SAFE_V_MAX,
             _PV_SAFE_V_MAX / v_head_max.clamp(min = _PV_SAFE_V_MAX),
             torch.ones_like(v_head_max),
         ).contiguous()
         v_clamp = v_head_max.clamp(max = 65504.0).contiguous()
-        del v_blk_max, v_head_max
+        del v_head_max
 
-        o = torch.empty_like(q)
         _sage_attn_d72_kernel[(num_q_blks, BH)](
             q_hi, q_lo, qs,
             k_hi, k_lo, ks,

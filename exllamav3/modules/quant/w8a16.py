@@ -169,7 +169,8 @@ class LinearW8A16:
         out_shape = x.shape[:-1] + (self.out_features,)
         x2 = x.reshape(-1, x.shape[-1])
         dtype = out_dtype or self.out_dtype or torch.half
-        w_fp16 = self.dequant_weight(device = x.device)
+        weights = params.get("w8a16_weights") if params else None
+        w_fp16 = weights[self] if weights is not None else self.dequant_weight(device = x.device)
         if x2.dtype != torch.half:
             x2 = x2.half()
         y = torch.empty((x2.shape[0], self.out_features), dtype = dtype, device = x.device)

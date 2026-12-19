@@ -367,6 +367,55 @@ def test_triton_sage_attn_d72_accuracy_extremes_and_guards(monkeypatch):
     assert vision.default_load_params(4096)["causal"] is False
 
 
+@pytest.mark.cuda_only
+def test_sage_d72_native_replay_and_unaligned_fallback(device, monkeypatch):
+    if torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("Native D72 is tuned for Ada")
+    monkeypatch.setattr(sage_triton_mod, "_VISION_SAGE_ATTN", True)
+    torch.manual_seed(513)
+    stream = torch.cuda.Stream(device = device)
+    with torch.cuda.stream(stream):
+        q, k, v = torch.randn(3, 2, 257, 3, 72, device = device, dtype = torch.half)
+        args = AttnArgs(2, 257, 3, 72, 257, 3, q, k, v, None, None, False, 72 ** -0.5, None, None, None, 0., None, None)
+        fn_triton_sage_attn_nocache(args)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream = stream):
+            actual = fn_triton_sage_attn_nocache(args)
+
+        # Reuse the captured buffers with different per-head scaling and a one-key tail.
+        v[:, :, 1].mul_(8192)
+        v[:, -1, 2].fill_(65504)
+        graph.replay()
+        with monkeypatch.context() as ref:
+            ref.setattr(sage_triton_mod, "device_capability", lambda _: (8, 0))
+            expected = fn_triton_sage_attn_nocache(args)
+        assert torch.equal(actual, expected)
+
+        # Contiguous storage alone does not guarantee 16-byte alignment for cp.async.
+        offset = v.new_empty(v.numel() + 1)[1:].view_as(v).copy_(v)
+        assert torch.equal(fn_triton_sage_attn_nocache(args._replace(v = offset)), expected)
+
+
+@pytest.mark.cuda_only
+def test_chunked_vision_mlp_weight_lifetime(device, monkeypatch):
+    import exllamav3.modules.mlp as mlp_mod
+    from exllamav3.modules.mlp import MLP
+
+    torch.manual_seed(7)
+    monkeypatch.setattr(mlp_mod, "_mlp_sub_chunk", 64)
+    mlp = MLP(None, "mlp", 128, 256, key_up = "up", key_down = "down", activation_fn = "gelu")
+    for lin in (mlp.ups[0], mlp.downs[0]):
+        w = torch.randn(lin.in_features, lin.out_features, device = device, dtype = torch.half) * 0.05
+        lin.inner = LinearW8A16(*w.shape, w, None)
+        lin.quant_type = "w8a16"
+    x = torch.randn(1, 131, 128, device = device, dtype = torch.half)
+    params = {}
+    for _ in range(2):
+        ref = torch.cat([mlp.forward(chunk, {}) for chunk in x.split(64, dim = 1)], dim = 1)
+        assert torch.equal(mlp.forward(x, params), ref)
+        mlp.ups[0].inner.w_i8.neg_()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "Requires CUDA GPU")
 def test_linear_w8a16_accuracy_vram_and_contracts(monkeypatch):
     torch.manual_seed(2)

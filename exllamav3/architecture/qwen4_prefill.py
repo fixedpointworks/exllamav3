@@ -1,5 +1,6 @@
-"""Replay full prefill chunks across runs of recurrent blocks. QSA stays eager."""
+"""Replay recurring prefill shapes across runs of recurrent blocks. QSA stays eager."""
 
+from collections import Counter
 from itertools import groupby
 
 import torch
@@ -9,14 +10,19 @@ from ..modules.hyperconnections import hc_flush
 from ..util.tensor import get_for_device
 
 
+# The full chunk owns the buffers. Bound additional graph executables for
+# recurring lengths, which still have their own CUDA graph metadata.
+_FULL_CHUNK = 4096
+_MAX_SHAPES = 5
+
+
 class Qwen4PrefillGraphs:
     def __init__(self, modules, pool, stream):
         self.pool = pool
         self.stream = stream
         self.graphs = {}
-        self.warmup = 0
-        self.hidden = None
-        self.pending = None
+        self._pool_guard = None
+        self.uses = Counter()
         self.spans = []
         self.mlps = []
 
@@ -32,15 +38,19 @@ class Qwen4PrefillGraphs:
 
 
     def run(self, forward, x, params, end):
-        if (not self.spans or x.shape[:2] != (1, 4096) or not params.get("recurrent_states")
+        batch, rows = x.shape[:2]
+        if (not self.spans or batch != 1 or not 256 <= rows <= _FULL_CHUNK or not params.get("recurrent_states")
                 or params.get("recurrent_history") or params.get("export_state_layers")
                 or "packed_prefill" in params or "backend" in params):
             return forward(x, params, 0, end, False)
-        if self.warmup < 2:
-            self.warmup += 1
-            return forward(x, params, 0, end, False)
-        if self.hidden is None:
-            rows = x.shape[1]
+        cached = self.graphs.get(rows)
+        if cached is None:
+            self.uses[rows] += 1
+            if self.uses[rows] <= 2 or len(self.graphs) >= _MAX_SHAPES:
+                return forward(x, params, 0, end, False)
+            if rows < _FULL_CHUNK and (not self.graphs or torch.cuda.mem_get_info(self.stream.device)[0] < 1024**3):
+                return forward(x, params, 0, end, False)
+        if not self.graphs:
             # The shared pool needs room for one block's transient activations as
             # well as the stream stack. Leave smaller devices on the eager path.
             if (not all(m.can_plan_on_device(rows, rows * m.num_experts_per_tok) for m in self.mlps)
@@ -50,11 +60,20 @@ class Qwen4PrefillGraphs:
 
         hidden = forward(x, params, 0, 4, False)
         hc_flush(params)
-        if self.hidden is None:
-            self.hidden = torch.empty_like(hidden)
+        if cached is not None:
+            graphs, buffers = cached
+            x = buffers[0]
+        elif rows == _FULL_CHUNK:
+            graphs, buffers = {}, None
             self.slots = {k: torch.empty_like(params[k], device = hidden.device)
                           for k in ("recurrent_slots", "recurrent_slots_scan")}
-        x = self.hidden.copy_(hidden)
+            x = torch.empty_like(hidden)
+        else:
+            # Use exact-length views. Padding would advance the recurrent state.
+            _, (base, y, post, _) = self.graphs[_FULL_CHUNK]
+            x = base[:, :rows]
+            graphs, buffers = {}, (x, y[:rows], post[:rows], None)
+        x.copy_(hidden)
         del hidden
         for k, buf in self.slots.items():
             buf.copy_(get_for_device(params, k, x.device))
@@ -67,31 +86,39 @@ class Qwen4PrefillGraphs:
             # Flushing it separately changes rounding in the next mix.
             pending = params.pop("hc_pending", None)
             if pending is not None:
-                self.pending[1].copy_(pending[1])
-                self.pending[2].copy_(pending[2])
-            if a not in self.graphs:
-                self.graphs[a] = self._capture(forward, params, a, b, pending is not None)
-            self.graphs[a].replay()
-            params["hc_pending"] = self.pending
+                buffers[1].copy_(pending[1])
+                buffers[2].copy_(pending[2])
+            if cached is None:
+                graphs[a], buffers = self._capture(forward, x, params, a, b, buffers, pending is not None)
+            graphs[a].replay()
+            params["hc_pending"] = buffers
+        # Publish the shape only once every span is ready for replay.
+        if cached is None:
+            self.graphs[rows] = graphs, buffers
+            self._pool_guard = None
         return x
 
 
-    def _capture(self, forward, params, a, b, has_pending):
+    def _capture(self, forward, hidden, params, a, b, buffers, has_pending):
         ctx = dict(params, **self.slots, dev_cache = {})
         if has_pending:
-            ctx["hc_pending"] = self.pending
+            ctx["hc_pending"] = buffers
         with torch.cuda.stream(self.stream):
             graph = torch.cuda.CUDAGraph()
             graph.capture_begin(pool = self.pool, capture_error_mode = "thread_local")
             try:
-                x = forward(self.hidden, ctx, a, b, False)
-                assert x.data_ptr() == self.hidden.data_ptr()
+                x = forward(hidden, ctx, a, b, False)
+                assert x.data_ptr() == hidden.data_ptr()
                 _, y, post, comb = ctx.pop("hc_pending")
                 assert comb is None
-                if self.pending is None:
-                    self.pending = (self.hidden, torch.empty_like(y), torch.empty_like(post), None)
-                self.pending[1].copy_(y)
-                self.pending[2].copy_(post)
+                if buffers is None:
+                    buffers = (hidden, torch.empty_like(y), torch.empty_like(post), None)
+                buffers[1].copy_(y)
+                buffers[2].copy_(post)
             finally:
                 graph.capture_end()
-        return graph
+                # An interrupted first capture can leave the shared pool without
+                # an owner. PyTorch cannot reuse the pool once that happens.
+                if not self.graphs:
+                    self._pool_guard = graph
+        return graph, buffers

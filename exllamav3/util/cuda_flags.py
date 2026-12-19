@@ -43,6 +43,7 @@ def nvcc_has_compress_mode(nvcc: list[str] | None) -> bool:
 # ldmatrix) with no portable form yet. Their bindings are compiled out as well and the extension reports
 # them missing through its HAS_* attributes (bindings.cpp), which the Python side checks before using them
 HIP_EXCLUDED_SOURCES = {
+    "sage_attn_d72.cu",     # Ada vision attention uses inline PTX
     "hgemm_f16acc.cu",      # fp16-accumulator hgemm (hgemm_f16acc): GeForce tensor-core PTX; RDNA uses rocm/wmma_gemm.cu
     "igemm_had.cu",         # CUDA INT8 tensor-core GEMM with fused Hadamard epilogue + cublasLt INT8 path
     "exl3_igemm_ragged.cu", # CUDA online-trellis-decoded INT8 tensor-core ragged GEMM with fused Hadamard epilogue

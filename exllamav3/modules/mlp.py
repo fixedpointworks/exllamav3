@@ -436,6 +436,11 @@ class MLP(Module):
             x2 = x.reshape(1, rows, x.shape[-1])
             if not x2.is_contiguous():
                 x2 = x2.contiguous()
+            # A large image revisits the same two weights in every chunk.
+            # Keep their dequantized views only until this MLP returns.
+            pair = self.ups[0], self.downs[0]
+            if self.num_slices == 1 and all(isinstance(lin, Linear) and lin.quant_type == "w8a16" for lin in pair):
+                params = dict(params, w8a16_weights = {lin.inner: lin.inner.dequant_weight(x.device) for lin in pair})
             d = None
             for r0 in range(0, rows, sub):
                 r1 = min(r0 + sub, rows)

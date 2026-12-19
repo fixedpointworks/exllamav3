@@ -39,3 +39,11 @@ size_t bighead_attn_workspace_size
     int kv_chunk_size,
     int dim
 );
+
+void sage_attn_d72
+(
+    const at::Tensor& qh, const at::Tensor& ql, const at::Tensor& qs,
+    const at::Tensor& kh, const at::Tensor& kl, const at::Tensor& ks,
+    const at::Tensor& vmax, const at::Tensor& v, const at::Tensor& o,
+    float scale, float pv_limit
+);

@@ -324,6 +324,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("K"), py::arg("mcg"), py::arg("mul1"), py::arg("tiles"), py::arg("bm_tile") = 64);
     m.def("hgemm_f16acc", &hgemm_f16acc, "hgemm_f16acc");
     m.def("hgemm_f16acc_status", &hgemm_f16acc_status, "hgemm_f16acc_status");
+    m.def("sage_attn_d72", &sage_attn_d72, "sage_attn_d72");
     m.def("fa75_fwd", &fa75_fwd, "fa75_fwd");
     m.def("fa75_fwd_slice", &fa75_fwd_slice, "fa75_fwd_slice");
 #endif
