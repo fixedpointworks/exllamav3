@@ -481,3 +481,37 @@ def test_packed_scan_preserves_segment_states(device, monkeypatch, state_dtype):
             )
             torch.testing.assert_close(actual[:, a:b], expected, rtol = 0.01, atol = 1e-3)
         torch.testing.assert_close(pool, ref, rtol = 1e-3, atol = 1e-5)
+
+
+@pytest.mark.cuda_only
+def test_chunk_graph_follows_recurrent_row(device):
+    from exllamav3.modules.gated_delta_net_fn.gated_delta_rule import gated_delta_rule_fn
+
+    nk, nv, d, n = 2, 4, 128, 128
+    qkv = torch.randn(1, n, (2 * nk + nv) * d, dtype = torch.bfloat16, device = device)
+    g = torch.nn.functional.logsigmoid(torch.randn(1, n, nv, device = device))
+    beta = torch.rand_like(g, dtype = torch.bfloat16)
+    pool = torch.randn(4, 1, nv, d, d, dtype = torch.half, device = device) * 0.05
+    slot = torch.zeros(1, dtype = torch.int32, device = device)
+
+    def scan(states, rows):
+        return gated_delta_rule_fn(
+            qkv, beta, g, states, slot, False, True, nk, nv, nk * d, nv * d, d, d,
+            params = {"recurrent_slots_scan": rows},
+        )
+
+    stream = torch.cuda.Stream(device = device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        scan(pool, slot)
+        ref = pool.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream = stream):
+            out = scan(pool, slot)
+        for row in [3, 0, 1, 3]:
+            slot.fill_(row)
+            qkv.normal_()
+            graph.replay()
+            expected = scan(ref, torch.tensor([row], dtype = torch.int32))
+            torch.testing.assert_close(out, expected, rtol = 0, atol = 0)
+            torch.testing.assert_close(pool, ref, rtol = 0, atol = 0)

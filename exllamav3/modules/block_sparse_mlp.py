@@ -1033,6 +1033,19 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             self.load_routing(**kwargs)
 
 
+    def can_plan_on_device(self, rows, assignments):
+        # First use takes the ordinary path to initialize the resident pointer tables.
+        recon = self.batch_recon
+        return (
+            FUSED_DET and getattr(ext, "HAS_MOE_DEVICE_PLAN", False)
+            and not self.cpu_offload and self.cpu_split_first is None and self.fused_mode_buffers is not None
+            and self.fused_rows < rows <= 4096 and assignments <= 2 * RECON_ROWS
+            and self.num_local_experts == self.num_experts <= 512
+            and self.interm_dtype == torch.half and 0 < RECON_INT8_MIN_ROWS <= self.fused_rows
+            and bool(recon) and recon.int8_fused_online and recon.ptr_tables is not None and recon.max_rows >= rows
+        )
+
+
     def _batch_recon_layer(self, y):
         """Per-module batched reconstruct state (moe_batch_recon.BatchReconLayer), built on
         first use; None when the module's configuration isn't covered (same conditions as the
@@ -1489,10 +1502,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # Count how many assignments per expert without a host sync (torch.bincount syncs to size its
                 # output). A token picks each expert at most once, so with no more rows than the fused
                 # kernel's row capacity no expert can exceed it: the counts stay on the device and everything
-                # is fused, which keeps the GPU fed through decode-sized batches. Larger batches read the
-                # counts back to plan the tiers (one sync per layer), with the planning vectorized so the gap
-                # between the readback and the launches stays short
+                # is fused. Resident online INT8 layers can also plan both tiers on the device for
+                # longer batches. Other configurations use the host plan below.
                 A = flat_expert_local.shape[0]
+                device_tiles = None
                 pre_gpu_cnt = getattr(self, "_split_prefill_gpu_counts", None)
                 self._split_prefill_gpu_counts = None
                 fused_ok = self.fused_mode_buffers is not None
@@ -1504,7 +1517,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 else:
                     expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
                     expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
-                    if fused_ok and num_tokens <= self.fused_rows:
+                    if (self.can_plan_on_device(num_tokens, A)
+                            and not (params.get("tp_warmup") or params.get("activate_all_experts")
+                                     or params.get("autosplit_measure") or "capture_sens" in params)):
+                        from .moe_device_plan import device_plan
+                        device_tables, device_tiles = device_plan(expert_count, A, RECON_INT8_MIN_ROWS)
+                    if device_tiles is not None or (fused_ok and num_tokens <= self.fused_rows):
                         expert_count_list = None
                         cnt = None
                     else:
@@ -1553,7 +1571,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 if FUSED_DET and (fused_total or groups):
                     inv_order = torch.empty_like(order).scatter_(
                         0, order, torch.arange(A, device = order.device))
-                    if expert_count_list is None:
+                    if device_tiles is not None:
+                        tables = device_tables
+                        n_slots = min(A, E * RECON_INT8_MIN_ROWS)
+                        scratch = torch.empty((n_slots, y.shape[1]), dtype = torch.float, device = y.device)
+                    elif expert_count_list is None:
                         # Row num_ex of expert_count is the sentinel bucket for picks outside this
                         # module's expert slice (TP shard, CPU split). Its slots are never written,
                         # so the gather below is restricted to the first num_ex table rows
@@ -1678,7 +1700,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     )
                 # num_active -1 = unknown (all fused), kernel launches at max concurrency
                 if fused_ok and (expert_count_list is None or fused_total > 0):
-                    if expert_count_list is None:
+                    if device_tiles is not None:
+                        limit = RECON_INT8_MIN_ROWS
+                        if self.mtile_ok and limit > MTILE_T1:
+                            if limit > MTILE_T2:
+                                run_fused(-2, MTILE_T2 + 1, limit, 64)
+                            run_fused(-2, MTILE_T1 + 1, min(MTILE_T2, limit), 32)
+                            run_fused(-2, 1, MTILE_T1, 16)
+                        else:
+                            run_fused(-2, 1, limit)
+                    elif expert_count_list is None:
                         run_fused(-1)
                     else:
                         cfm = cf[fmask]
@@ -1740,6 +1771,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     if scratch is not None:
                         ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
                                             tables[1, :num_ex], tables[0, :num_ex], tables[2, :num_ex], weight_sorted)
+                        if device_tiles is not None:
+                            del scratch, fused_scratch
+                            scratch = torch.empty((A, y.shape[1]), dtype = torch.half, device = y.device)
+                            self.batch_recon.run_device_tiles(y.contiguous(), token_sorted, tables[1], device_tiles, scratch)
+                            starts = tables[1, :num_ex]
+                            ext.exl3_moe_gather(final_hidden_states, scratch, flat_expert_local, inv_order,
+                                                starts, starts, tables[3, :num_ex], weight_sorted)
                         del scratch, tables, inv_order
 
                 out_state = None

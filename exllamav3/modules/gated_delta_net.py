@@ -44,7 +44,7 @@ from ..cache.recurrent import (
 )
 from ..util import profile_opt
 from .attention_fn.bc_attn import MAX_BSZ as _BC_MAX_BSZ, MAX_QLEN as _BC_MAX_QLEN, decode_slot_ok as _bc_slot_ok
-from ..cache.recurrent import host_copy
+from ..cache.recurrent import host_copy, host_pool
 
 
 def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
@@ -90,14 +90,48 @@ def mp_cache_recurrent_rewind(local_context: dict, cache_id: int, slot: int, las
     _rewind_layers(layers, slot, last_history, num_tokens, spec_row, spec_shape, base_row, scratch_row)
 
 
+def _stash_layers(layers, slot, position, parity):
+    # Keep the checkpoint layout and long-lived buffers pageable. Only the two
+    # homogeneous device stacks use transient pinned storage, on the caller's stream.
+    saved = [None] * len(layers)
+    groups = {}
+    for i, layer in enumerate(layers):
+        if not isinstance(layer, GDNLayerState):
+            saved[i] = layer.stash(slot, position)
+            continue
+        state, conv = layer.stash_sources(slot, parity)
+        key = (state.device, state.dtype, state.shape, conv.shape)
+        groups.setdefault(key, []).append((i, state, conv))
+
+    for (device, _, _, _), group in groups.items():
+        indices, states, convs = zip(*group)
+        size = (states[0].nbytes + convs[0].nbytes) * len(group)
+        if device.type != "cuda" or len(group) == 1 or size > 64 * 1024**2:
+            for i, state, conv in group:
+                saved[i] = (host_copy(state), host_copy(conv))
+            continue
+
+        with torch.cuda.device(device):
+            transfers = []
+            for rows in (states, convs):
+                packed = torch.stack(rows)
+                stage = torch.empty_like(packed, device = "cpu", pin_memory = True)
+                transfers.append(stage.copy_(packed, non_blocking = True))
+            ready = torch.cuda.Event(blocking = True)
+            ready.record()
+            # Acquire the cache buffers while the device-to-host copies are in flight.
+            targets = [[host_pool.take(t.shape, t.dtype) for t in rows] for rows in (states, convs)]
+            ready.synchronize()
+        for dst, src in zip(targets, transfers):
+            torch._foreach_copy_(dst, src.unbind())
+        for i, pair in zip(indices, zip(*targets)):
+            saved[i] = pair
+    return saved
+
+
 def mp_cache_recurrent_stash_gdn(local_context: dict, cache_id: int, cp_handle: int, slot: int, position: int, parity: int):
-    recurrent_modules = local_context["recurrent_modules"]
-    recurrent_cache = local_context["recurrent_cache"]
-    stashed = []
-    for module in recurrent_modules:
-        l = module.tp_recurrent_lookup[cache_id]
-        stashed.append(l.stash(slot, position, parity) if isinstance(l, GDNLayerState) else l.stash(slot, position))
-    recurrent_cache[cp_handle] = stashed
+    layers = [m.tp_recurrent_lookup[cache_id] for m in local_context["recurrent_modules"]]
+    local_context["recurrent_cache"][cp_handle] = _stash_layers(layers, slot, position, parity)
 
 
 def mp_cache_recurrent_unstash_gdn(local_context: dict, cache_id: int, cp_handle: int, slot: int, position: int, parity: int):
@@ -221,11 +255,7 @@ class GDNState:
 
 
     def stash_layers(self, layers: dict):
-        return {
-            k: l.stash(self.slot, self.position, self.parity) if isinstance(l, GDNLayerState)
-            else l.stash(self.slot, self.position)
-            for k, l in layers.items()
-        }
+        return dict(zip(layers, _stash_layers(layers.values(), self.slot, self.position, self.parity)))
 
 
     def stash(self):
@@ -448,13 +478,14 @@ class GDNLayerState:
         return self._rewind_layer
 
 
-    def stash(self, slot, position: int = 0, parity: int = 0):
-        cdim = self.module.conv_kernel_size
+    def stash_sources(self, slot, parity):
         row = 2 * slot + parity
-        return (
-            host_copy(self.recurrent_state[row : row + 1]),
-            host_copy(self.conv_state[slot, :, :cdim])
-        )
+        return self.recurrent_state[row : row + 1], self.conv_state[slot, :, :self.module.conv_kernel_size]
+
+
+    def stash(self, slot, position: int = 0, parity: int = 0):
+        state, conv = self.stash_sources(slot, parity)
+        return host_copy(state), host_copy(conv)
 
 
     def unstash(self, slot, stashed, position: int = 0, parity: int = 0):

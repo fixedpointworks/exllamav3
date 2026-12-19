@@ -45,7 +45,7 @@ def test_draft_batch_only_draws_seeds_for_reachable_positions(device):
         job._nan_checked = True
         job.generator = g
     logits = torch.zeros(2, 3, 32, device = device)
-    masks = {id(jobs[0]): torch.tensor([[4], [8]], device = device, dtype = torch.int32)}
+    masks = {id(jobs[0]): torch.tensor([[4], [8]], dtype = torch.int32)}
     pinned = torch.empty(2, 3, dtype = torch.long, pin_memory = True)
     initial = [job.rng.getstate() for job in jobs]
     assert g._sample_draft_batch(jobs, logits, masks, pinned) is None
@@ -63,7 +63,7 @@ def test_draft_batch_only_draws_seeds_for_reachable_positions(device):
         job.rng.setstate(state)
         for i, (sample, _) in enumerate(samples):
             if r == 0:
-                job.device_logit_mask = masks[id(job)][i:i + 1]
+                job.device_logit_mask = masks[id(job)][i:i + 1].to(device)
             expected = job.receive_logits(logits[r:r + 1, i:i + 1])[0]
             assert sample[0].item() == expected.item()
         assert job.rng.getstate() == after
@@ -73,7 +73,7 @@ class _Reached(Exception):
     pass
 
 
-def _speculative_generator(monkeypatch, job):
+def _speculative_generator(job):
     """A stand-in generator whose iterate_gen runs up to the verify pass's readback (a draft window of 2)"""
     g = Generator.__new__(Generator)
     g.active_jobs = [job]
@@ -82,10 +82,9 @@ def _speculative_generator(monkeypatch, job):
     g.target_recurrent = False
     g.prev_ids = 0
     g.draft_sample_pinned = torch.empty((32, 8), dtype = torch.long)
-    g._stage_arena = lambda rows, width, with_positions: (None, (None, None, None))
+    g.stage_arenas = {}
     g._upload_arena = lambda arena, rows, width, with_positions, params: None
     g._staging = lambda name, rows, width = None, dtype = torch.int32: torch.empty(rows, width, dtype = dtype)
-    monkeypatch.setattr(gen_mod.ext, "generator_stage_decode", lambda *args: None)
     def reached(device):
         raise _Reached
     g._sync_verify_pass = reached
@@ -93,7 +92,8 @@ def _speculative_generator(monkeypatch, job):
 
 
 def _serial_job(**overrides):
-    seq = SimpleNamespace(kv_position = 4, block_index_tensor = None, sequence_ids = [0] * 9)
+    seq = SimpleNamespace(kv_position = 4, block_index_tensor = torch.zeros(1, dtype = torch.int32),
+                          sequence_ids = [0] * 9)
     job = SimpleNamespace(
         sequences = [seq], embeddings = [], new_tokens = 5, min_new_tokens = 0, filters = [], filter_futures = [],
         logit_masks = [], checkpoint = None, forced_ids = None, time_first_token = 0.0,
@@ -107,6 +107,28 @@ def _serial_job(**overrides):
     return job
 
 
+def test_image_alias_table_tracks_the_window_without_resetting_mrope():
+    from exllamav3.tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
+
+    ids = torch.tensor([[FIRST_MM_EMBEDDING_INDEX, 3, 5]])
+    job = _serial_job(embeddings = [object()], alt_rope_offset = -2,
+                      get_input_ids_list = lambda *args, **kwargs: [ids])
+    g = _speculative_generator(job)
+    g.model.caps = ("mrope",)
+    observed = []
+
+    def observe(input_ids, params):
+        observed.append((params["indexed_embeddings"], params["positions"].item()))
+        raise _Reached
+
+    g.model.forward = observe
+    for token in (FIRST_MM_EMBEDDING_INDEX, 42, FIRST_MM_EMBEDDING_INDEX + 1):
+        ids[0, 0] = token
+        with pytest.raises(_Reached):
+            g.iterate_gen([], ids[:, 1:])
+    assert observed == [(job.embeddings, 2), ([], 2), (job.embeddings, 2)]
+
+
 # Jobs the batched readback skips (each position is sampled after the previous one is accepted): the verify pass
 # still gets its tick and hot handoff ahead of the serial walk
 @pytest.mark.parametrize("overrides", [
@@ -114,8 +136,8 @@ def _serial_job(**overrides):
     dict(sampler = SimpleNamespace(reqs_past_ids = True)),
     dict(min_new_tokens = 10),
 ], ids = ["banned_strings", "past_ids", "min_new_tokens"])
-def test_serial_readback_still_syncs_the_verify_pass(monkeypatch, overrides):
-    g = _speculative_generator(monkeypatch, _serial_job(**overrides))
+def test_serial_readback_still_syncs_the_verify_pass(overrides):
+    g = _speculative_generator(_serial_job(**overrides))
     with pytest.raises(_Reached):
         g.iterate_gen([], torch.zeros(1, 2, dtype = torch.long))
 

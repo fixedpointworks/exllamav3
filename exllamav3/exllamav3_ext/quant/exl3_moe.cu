@@ -329,7 +329,8 @@ inputs:
     num_active:
         number of experts with 0 < token count <= max_tokens_per_expert, i.e. the number of experts this kernel
         will process. Used to size the launch: fewer, wider expert groups when few experts are active. Pass -1 if
-        unknown (defaults to MOE_SMS_PER_EXPERT-wide groups at max concurrency)
+        unknown (defaults to MOE_SMS_PER_EXPERT-wide groups at max concurrency). On CUDA, -2 counts the
+        selected experts on the device and reproduces the group geometry of the known-count launch.
 
     order:
         optional (num_active,) int32: the experts of this launch in the order the groups should draw them.
@@ -700,6 +701,12 @@ void exl3_moe
     }
     const int launch_smem = smem_max;
     dim3 grid_dim(group_size, 1, num_groups);
+    if (num_active == -2)
+    {
+        // One block per SM. The kernel partitions this grid into complete expert groups.
+        grid_dim = dim3(num_sms, 1, 1);
+        num_groups = -num_groups;
+    }
 
     if (moe_kernel_attr_set[device].find((void*) kernel) == moe_kernel_attr_set[device].end())
     {

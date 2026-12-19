@@ -665,3 +665,24 @@ def test_worst_case_bytes_covers_online_int8_peak(monkeypatch):
     monkeypatch.setattr(mbr_mod, "RECON_INT8", False)
     est_fp16 = mbr_mod.worst_case_bytes((128, 1024, 3), (128, 1024, 3), (1024, 128, 3), False, 512, True)
     assert est_fp16 >= 512 * (128 * 2 + 1024 * 2 * 2), f"worst_case_bytes underestimated FP16 single expert: {est_fp16}"
+
+
+@pytest.mark.cuda_only
+def test_device_plan_keeps_expert_boundaries_and_partial_tiles(device):
+    from exllamav3.modules.moe_device_plan import device_plan
+
+    counts = [0, 1, 16, 17, 32, 33, 48, 49, 63, 64, 65, 0, 127, 129, 4096]
+    tables, tiles = device_plan(torch.tensor(counts + [0], device = device), sum(counts), 48)
+    starts = [0]
+    light = [0]
+    expected = []
+    for e, n in enumerate(counts):
+        if n > 48:
+            expected.extend([starts[-1] + r, min(n - r, 64), e, 0] for r in range(0, n, 64))
+        starts.append(starts[-1] + n)
+        light.append(light[-1] + (n if n <= 48 else 0))
+    assert tables[0, :-1].tolist() == light[:-1]
+    assert tables[1].tolist() == starts
+    assert tables[2, :-1].tolist() == [int(0 < n <= 48) for n in counts]
+    assert tables[3, :-1].tolist() == [2 * int(n > 48) for n in counts]
+    assert tiles[tiles[:, 1] > 0].tolist() == expected

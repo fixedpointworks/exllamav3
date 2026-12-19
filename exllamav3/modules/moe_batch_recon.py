@@ -612,12 +612,6 @@ class BatchReconLayer:
         eligible (zero weight scratch / reconstruct_int8_batch), else BM=64 igemm_had_ragged."""
         B, R = len(counts), sum(counts)
         dev = y_ext.device
-        kg, ng, Kg = self.dims_g
-        ku, nu, Ku = self.dims_u
-        kd, nd, Kd = self.dims_d
-        ptr_g, ptr_u, ptr_d = ptrs
-        sp_g, sp_u, sp_d = scale_ptrs
-
         offs_np = np.empty(B + 1, dtype = np.int64)
         offs_np[0] = 0
         np.cumsum(counts, out = offs_np[1:])
@@ -639,6 +633,44 @@ class BatchReconLayer:
             row_acc += c
         tiles_d = host_to_device(torch.from_numpy(np.asarray(tiles_list, dtype = np.int32)), dev)
 
+        d = self._run_int8_tiles(y_ext, tok_ext, meta[1], ptrs, scale_ptrs, out_slab, seg_offsets, tiles_d,
+                                 bm, R, None if fused_online else counts)
+        if out_slab is not None:
+            return
+        cnt = meta[2]
+        first = meta[1] - (torch.cumsum(cnt, 0) - cnt)
+        src = torch.arange(R, device = dev) + torch.repeat_interleave(first, cnt, output_size = R)
+        tok = tok_ext.index_select(0, src)
+        ho = out_ext.shape[1]
+        d[:, :ho].mul_(w_ext.index_select(0, src).float().unsqueeze(1))
+        if DETERMINISTIC:
+            r0 = 0
+            for c in counts:
+                out_ext.index_add_(0, tok[r0 : r0 + c], d[r0 : r0 + c, :ho])
+                r0 += c
+        else:
+            out_ext.index_add_(0, tok, d[:, :ho])
+
+
+    def run_device_tiles(self, y, tokens, offsets, tiles, out_slab):
+        scales = self.scale_ptrs
+        self._run_int8_tiles(y, tokens, offsets[:-1], self.ptr_tables, (scales["g"], scales["u"], scales["d"]),
+                             out_slab, offsets, tiles, 64, tokens.numel(), partial = True)
+
+
+    def _run_int8_tiles(self, y_ext, tok_ext, starts, ptrs, scale_ptrs, out_slab, seg_offsets, tiles_d,
+                        bm, R, counts = None, partial = False):
+        fused_online = counts is None
+        # The device plan leaves the light experts' rows to the fused tier. Zero
+        # those holes before the activation kernel, which visits every row.
+        alloc = torch.zeros if partial else torch.empty
+        dev = y_ext.device
+        kg, ng, Kg = self.dims_g
+        ku, nu, Ku = self.dims_u
+        kd, nd, Kd = self.dims_d
+        ptr_g, ptr_u, ptr_d = ptrs
+        sp_g, sp_u, sp_d = scale_ptrs
+
         if fused_online:
             def run_proj(xq, ptr, out, rs, svh_p, Kp, cb):
                 ext.exl3_igemm_had_ragged(xq, ptr, out, rs, svh_p, Kp, cb[0], cb[1], tiles_d, bm)
@@ -648,7 +680,7 @@ class BatchReconLayer:
         xq_u = torch.empty((R, ku), dtype = torch.int8, device = dev)
         rs_u = torch.empty((R,), dtype = torch.float32, device = dev)
         ext.had_r_128_quant_int8_moe_rows(
-            y_ext, tok_ext, meta[1].contiguous(), seg_offsets,
+            y_ext, tok_ext, starts.contiguous(), seg_offsets,
             sp_g[0].contiguous(), xq_g, rs_g,
             sp_u[0].contiguous(), xq_u, rs_u,
             1.0,
@@ -656,11 +688,11 @@ class BatchReconLayer:
 
         idt = torch.float if self.interm_fp32 else torch.half
         if fused_online:
-            u = torch.empty((R, nu), dtype = idt, device = dev)
+            u = alloc((R, nu), dtype = idt, device = dev)
             run_proj(xq_u, ptr_u.contiguous(), u, rs_u, sp_u[1].contiguous(), Ku, self.cb_u)
             del xq_u, rs_u
 
-            g = torch.empty((R, ng), dtype = idt, device = dev)
+            g = alloc((R, ng), dtype = idt, device = dev)
             run_proj(xq_g, ptr_g.contiguous(), g, rs_g, sp_g[1].contiguous(), Kg, self.cb_g)
             del xq_g, rs_g
 
@@ -680,6 +712,7 @@ class BatchReconLayer:
             run_proj(xq_d, ptr_d.contiguous(), d, rs_d, sp_d[1].contiguous(), Kd, self.cb_d)
             del xq_d, rs_d
         else:
+            B = len(counts)
             w_scratch = torch.empty(B * max(kg * ng, ku * nu, kd * nd), dtype = torch.int8, device = dev)
             Wu = w_scratch[:B * nu * ku].view(B, nu, ku)
             ws_u = ext.reconstruct_int8_batch(Wu, ptr_u.contiguous(), Ku, *self.cb_u)
@@ -710,16 +743,4 @@ class BatchReconLayer:
             d = torch.empty((R, nd), dtype = torch.float, device = dev)
             ext.igemm_had_ragged(xq_d, Wd, d, rs_d, sp_d[1].contiguous(), ws_d, counts, tiles_d)
             del xq_d, rs_d, Wd, w_scratch
-        cnt = meta[2]
-        first = meta[1] - (torch.cumsum(cnt, 0) - cnt)
-        src = torch.arange(R, device = dev) + torch.repeat_interleave(first, cnt, output_size = R)
-        tok = tok_ext.index_select(0, src)
-        ho = out_ext.shape[1]
-        d[:, :ho].mul_(w_ext.index_select(0, src).float().unsqueeze(1))
-        if DETERMINISTIC:
-            r0 = 0
-            for c in counts:
-                out_ext.index_add_(0, tok[r0 : r0 + c], d[r0 : r0 + c, :ho])
-                r0 += c
-        else:
-            out_ext.index_add_(0, tok, d[:, :ho])
+        return d

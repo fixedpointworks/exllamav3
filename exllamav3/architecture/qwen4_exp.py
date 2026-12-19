@@ -432,6 +432,24 @@ class Qwen4ExpModel(Model):
             self.caps.update({"mrope": True})
             self.g_rope = RoPE("cpu", config.rope_settings)
 
+    def make_prefill_graphs(self, pool, stream):
+        """Return a graph runner for supported single-device layouts, otherwise use eager inference."""
+        from .qwen4_prefill import Qwen4PrefillGraphs
+
+        if (self.loaded_tp or self.active_devices != [stream.device.index] or not self.config.use_moe
+                or not self.caps.get("batch_mtp") or not isinstance(self.fwd_modules[3][0], PLELayer)
+                or not isinstance(self.fwd_modules[4][0].attn, GatedDeltaNet)):
+            return None
+        graphs = Qwen4PrefillGraphs(self.fwd_modules, pool, stream)
+        # Each captured span ends with a residual deferred into the next tiled mix.
+        for _, end, capture in graphs.spans:
+            if capture:
+                nxt = self.fwd_modules[end - 1][0].mlp_hc.next_site
+                if nxt is None or not nxt.tiled or nxt.w_h is None or nxt.w_h.device != stream.device:
+                    return None
+        return graphs
+
+
     def rewind_mtp_batch(self, states, drops, width):
         """Settle a row-major target pass before any of its slots can be reused."""
         cache = states[0].cache

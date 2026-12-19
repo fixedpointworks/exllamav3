@@ -315,6 +315,17 @@ def gated_delta_rule_fn(
         k = k.view(bsz, seqlen, -1, k_head_dim)
         v = v.view(bsz, seqlen, -1, v_head_dim)
 
+        # A captured prefill supplies device-side slot indices. Reading them back
+        # would freeze the first request's recurrent row into every replay.
+        slots = params.get("recurrent_slots_scan")
+        if bsz == 1 and slots is not None and slots.is_cuda and save_state and not history:
+            pool = recurrent_state[:, 0]
+            rows = slots.long()
+            state = pool.index_select(0, rows).float()
+            out, new_state = _chunked_scan(chunk_gated_delta_rule, q, k, v, g, beta, state, True)
+            pool.index_copy_(0, rows, new_state.to(pool.dtype))
+            return out
+
         # (Grouped attn supported in fla-core now)
         rows_out, rows_in = chunked_rows()
         core_attn_out = []

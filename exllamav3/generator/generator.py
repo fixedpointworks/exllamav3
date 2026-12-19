@@ -7,6 +7,7 @@ from ..model.prefill_pipeline import PrefillPipeline
 from ..cache.cache import Cache
 from ..cache.recurrent import RecurrentCache, PairedState, host_pool, mp_host_pool_release
 from ..tokenizer.tokenizer import Tokenizer
+from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..constants import PAGE_SIZE
 from ..util import cuda_sync_active
 from ..ext import exllamav3_ext as ext
@@ -1407,7 +1408,9 @@ class Generator:
         max_pages_batch = (max_pages_batch + 15) // 16 * 16
         block_index = self._staging("draft_block_index", batch_size, max_pages_batch)
         block_index.zero_()
-        cache_seqlens = self._staging("draft_cache_seqlens", batch_size)
+        # An earlier step may still be reading pinned lengths asynchronously.
+        lengths = self._staging("draft_cache_seqlens", batch_size * max(window, 1)).view(-1, batch_size)
+        cache_seqlens = lengths[0]
         batch = 0
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
@@ -1468,6 +1471,8 @@ class Generator:
             target_states = [job.recurrent_state.target for job in self.active_jobs if job.is_prefill_done()] \
                 if self.target_recurrent else None
         for idx in range(1 if block else window):
+            if idx and not target_kv:
+                cache_seqlens = torch.add(cache_seqlens, 1, out = lengths[idx])
             params = {
                 "target_hidden": temp_hidden,
                 "target_aux": temp_aux,
@@ -1498,7 +1503,6 @@ class Generator:
             # Without a row from the sparse head, the next step looks the token up in the embedding table,
             # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
             batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
-            cache_seqlens += 1
             # Drafters that re-project their state for the next step hand it back through params
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             draft_conf = params.get("draft_conf")
@@ -2547,6 +2551,14 @@ class Generator:
             })
 
 
+    @staticmethod
+    def _copy_spec_mask(dst, mask):
+        words = min(mask.shape[1], dst.shape[1])
+        dst[:, :words].copy_(mask[:, :words])
+        if words < dst.shape[1]:
+            dst[:, words:].zero_()
+
+
     def _sample_draft_batch(self, jobs, logits, masks, pinned):
         """Sample independent MTP positions together, preserving each job's serial RNG stream."""
         key = None
@@ -2565,18 +2577,22 @@ class Generator:
         rows, width, _ = logits.shape
         seeds = self._staging("sample_seeds", rows * width)
         draws = seeds.numpy().view("uint32")
-        pieces = []
+        # Pack on the host before the single upload. A fresh allocation lets
+        # the pinned allocator track the transfer even if sampling raises.
+        packed = None
+        if masks:
+            packed = torch.empty((rows, width, self.padded_vocab_size // 32), dtype = torch.int32, pin_memory = True)
         staged_jobs = {}
         for r, job in enumerate(jobs):
             mask = masks.get(id(job))
             count = width if mask is None else min(width, mask.shape[0])
             if mask is not None:
-                pieces.append(mask[:count])
+                self._copy_spec_mask(packed[r, :count], mask[:count])
                 # Unreachable positions need a valid mask but must not advance the RNG.
                 if count < width:
-                    pieces.append(mask[:1].expand(width - count, -1))
-            elif masks:
-                pieces.append(logits.new_full((width, self.padded_vocab_size // 32), -1, dtype = torch.int32))
+                    packed[r, count:].copy_(packed[r, :1])
+            elif packed is not None:
+                packed[r].fill_(-1)
 
             rng_state = job.rng.getstate()
             staged = []
@@ -2587,7 +2603,7 @@ class Generator:
 
         tokens = jobs[0].sampler.forward(
             logits, rand_u32 = seeds.to(logits.device, non_blocking = True), tokenizer = self.tokenizer,
-            logit_mask = torch.cat(pieces) if pieces else None,
+            logit_mask = packed.flatten(0, 1).to(logits.device, non_blocking = True) if packed is not None else None,
         )
         pinned.copy_(tokens, non_blocking = True)
         return staged_jobs
@@ -2680,6 +2696,11 @@ class Generator:
             else:
                 batch_ids = torch.cat(input_ids_list, dim = 0)
 
+        # The staged IDs are on the host. Only forward the image table when this window
+        # contains an alias (e.g. a prompt ending in an image); MRoPE offsets still apply.
+        if active_embeddings and batch_ids.device.type == "cpu" and batch_ids.max().item() < FIRST_MM_EMBEDDING_INDEX:
+            active_embeddings = []
+
         # Collect recurrent states for batch
         # Recurrent models carry mutable state beside the K/V cache; pass one state object per compact batch job so
         # the model can advance or rewind it consistently with accepted draft tokens.
@@ -2694,7 +2715,7 @@ class Generator:
         # submit -> forward -> mask-collection span drains every background worker launched this round.
         spec_llg_futures = {}
         spec_llg_masks = {}
-        draft_rows_list = draft_tokens.tolist() if draft_tokens is not None and not _NO_BATCH_READBACK else None
+        draft_rows_list = draft_tokens[:batch_size].tolist() if draft_tokens is not None and not _NO_BATCH_READBACK else None
         try:
             row_idx = 0
             for job in batch_jobs:
@@ -2776,20 +2797,10 @@ class Generator:
             for job in batch_jobs:
                 fut = spec_llg_futures.get(id(job))
                 if fut is not None:
-                    masks_cpu = fut.result()
-                    k = masks_cpu.shape[0]
-                    pinned_m = job.get_pinned_spec_logit_bitmasks(k)[:k]
-                    w = min(masks_cpu.shape[-1], pinned_m.shape[-1])
-                    pinned_m[:, :w].copy_(masks_cpu[:, :w])
-                    if w < pinned_m.shape[-1]:
-                        pinned_m[:, w:] = 0
-                    dev_masks = pinned_m.to(job.logits_device, non_blocking = True)
-                    spec_llg_masks[id(job)] = dev_masks
-                    job.device_logit_mask = dev_masks[0:1]
-                    job.prepare_sampling_past_ids()
+                    spec_llg_masks[id(job)] = fut.result()
                 else:
                     job.prepare_logit_mask()
-                    job.prepare_sampling_past_ids()
+                job.prepare_sampling_past_ids()
         except BaseException:
             # Drain all background filter workers launched this round before any error escapes
             for fut in spec_llg_futures.values():
@@ -2946,9 +2957,13 @@ class Generator:
                 if not can_stage_first:
                     full_window = False
                     continue
-                dev_spec = spec_llg_masks.get(id(job))
-                if dev_spec is not None:
-                    stage_n = min(W, dev_spec.shape[0])
+                mask = spec_llg_masks.get(id(job))
+                dev_spec = None
+                if mask is not None:
+                    stage_n = min(W, mask.shape[0])
+                    host = job.get_pinned_spec_logit_bitmasks(stage_n)[:stage_n]
+                    self._copy_spec_mask(host, mask[:stage_n])
+                    dev_spec = host.to(job.logits_device, non_blocking = True)
                 elif (
                     not any(f.is_active for f in job.filters)
                     and not job.sampler.reqs_past_ids

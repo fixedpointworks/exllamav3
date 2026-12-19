@@ -857,3 +857,55 @@ def test_gr_mix_triton_noncontiguous_upx_h(device):
     assert torch.equal(s_a, s_b)
     assert torch.equal(post_a, post_b)
     assert torch.equal(mixed_a, mixed_b)
+
+
+@pytest.mark.cuda_only
+def test_prefill_graph_boundaries_preserve_deferred_residuals(device):
+    """Exercise both sides of an eager block between two captured recurrent blocks."""
+    from types import SimpleNamespace
+
+    from exllamav3.architecture.qwen4_exp import Qwen4ExpModel
+    from exllamav3.modules.gated_delta_net import GatedDeltaNet
+    from exllamav3.modules.ple import PLELayer
+    from exllamav3.util.tensor import get_for_device
+
+    sites = [make_site(device, 256, 64, True, seed = i) for i in range(3)]
+    mixer = make_site(device, 256, 64, False, seed = 3)
+    GatedResidual.link_sites([*sites, mixer])
+    mlp = SimpleNamespace(can_plan_on_device = lambda rows, picks: True, num_experts_per_tok = 2)
+    blocks = [SimpleNamespace(attn = GatedDeltaNet.__new__(GatedDeltaNet) if i != 1 else None,
+                              mlp = mlp, mlp_hc = site) for i, site in enumerate(sites)]
+    modules = [(None,)] * 3 + [(PLELayer.__new__(PLELayer),)] + [(b,) for b in blocks] + [(mixer,)]
+    pool, stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream(device = device)
+    model = Qwen4ExpModel.__new__(Qwen4ExpModel)
+    model.active_devices, model.loaded_tp = [stream.device.index], False
+    model.config, model.caps = SimpleNamespace(use_moe = True), {"batch_mtp": True}
+    model.fwd_modules = modules
+    graphs = model.make_prefill_graphs(pool, stream)
+
+    def forward(x, params, start, end, prefill):
+        for i in range(max(start, 4), end):
+            if i == 7:
+                return mixer.forward(x, params)
+            site = sites[i - 4]
+            post, _, y = site.mix(x, params)
+            slot = get_for_device(params, "recurrent_slots_scan", x.device)
+            x = site.apply_(x, y + slot.half(), post, None, params)
+        return x
+
+    for row in (2, 1, 0, 3, 1):
+        x = torch.randn(1, 4096, 4, 256, device = device)
+        params = dict(recurrent_states = [object()], recurrent_slots = torch.tensor([row // 2]),
+                      recurrent_slots_scan = torch.tensor([row]))
+        ref = forward(x.clone(), params.copy(), 0, len(modules), False)
+        actual = graphs.run(forward, x, params, len(modules))
+        assert torch.equal(actual, ref)
+        assert "hc_pending" not in params
+    assert len(graphs.graphs) == 2
+
+    # Both the first captured block and the last deferred handoff are required.
+    mixer.tiled = False
+    assert model.make_prefill_graphs(pool, stream) is None
+    mixer.tiled = True
+    blocks[0].attn = None
+    assert model.make_prefill_graphs(pool, stream) is None

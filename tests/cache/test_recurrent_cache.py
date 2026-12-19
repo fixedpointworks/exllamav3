@@ -174,3 +174,36 @@ def test_closed_cache_frees_memory_for_a_replacement():
     new.put(1, FakeState(position = 0))
     # Allocated fresh, since the pool was emptied and the old buffers' memory returned
     assert host_pool.allocated == allocated + 4 and host_pool.reused == reused
+
+
+@pytest.mark.parametrize("parity,dtype", [(0, torch.float), (1, torch.half)])
+def test_gdn_stash_survives_reuse_with_speculative_history(device, parity, dtype):
+    from exllamav3.modules.gated_delta_net import GDNLayerState, GDNState
+
+    module = SimpleNamespace(fdim_qkv = 512, conv_kernel_size = 4, num_v_heads = 2,
+                             num_k_heads = 2, k_head_dim = 32, v_head_dim = 32)
+    layers = {i: GDNLayerState(module, 2, 8, 0, dtype) for i in range(4)}
+    cache = SimpleNamespace(model = SimpleNamespace(loaded_tp = False), get_all_recurrent_layers = lambda: layers)
+    state = GDNState(cache, 1, 256, clear = False, test_state = True)
+    state.parity = parity
+    for i, layer in layers.items():
+        layer.alloc(device)
+        layer.recurrent_state[state.base_row()].fill_(i + 1)
+        layer.conv_state[1, :, :4].fill_(i + 5)
+        layer.conv_state[1, :, 4:].fill_(9)
+
+    stream = torch.cuda.Stream(device = device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        saved = state.stash()
+        for layer in layers.values():
+            layer.clear(1)
+        other = state.stash()
+        state.unstash(saved)
+        for i, layer in layers.items():
+            assert not any(t.is_pinned() for t in saved[i])
+            assert not other[i][0].any() and not other[i][1].any()
+            assert (layer.recurrent_state[state.base_row()] == i + 1).all()
+            assert (layer.conv_state[1, :, :4] == i + 5).all()
+            assert not layer.conv_state[1, :, 4:].any()
+    host_pool.give([saved, other])

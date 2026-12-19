@@ -40,12 +40,18 @@ void moe_gemm_tile
     const int size_k,
     const int size_n,
     int* __restrict__ locks,
-    const int K
+    const int K,
+    const int block_idx,
+    const int group_size
 )
 {
     // Fragment pipeline depth: the 64-row tile keeps two B stages so its A fragments fit
     constexpr int FS = (MT >= 64) ? 2 : MOE_FRAG_STAGES;
-    #define ARGS in_addr, trellis, out_addr, MIN(size_m, MT), size_k, size_n, locks, nullptr
+    #if defined(USE_ROCM)
+        #define ARGS in_addr, trellis, out_addr, MIN(size_m, MT), size_k, size_n, locks, nullptr
+    #else
+        #define ARGS in_addr, trellis, out_addr, MIN(size_m, MT), size_k, size_n, locks, nullptr, 0, nullptr, 0, block_idx, group_size
+    #endif
     #define SHAPE_ARGS MT, MOE_TILESIZE_K, N_TILE, MOE_SH_STAGES, FS
     // Compile-time rate: t_bits, or t_bits + 0.5 with t_half (mul1 codebook only). Otherwise the runtime K
     // arrives in half-bit units (2 * bits + half, see bits_k.cuh): even = integer rates, odd = the
@@ -201,10 +207,31 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
 #if !defined(USE_ROCM)
     static_assert(!PIPE && !PIPE_I8, "the pipelined mainloops exist for RDNA only");
 #endif
-    const int group_idx = blockIdx.z;
-    const int block_idx = blockIdx.x;
-    const int group_size = gridDim.x;  // SMs per expert, set at launch
-    const int num_groups = gridDim.z;
+    int group_idx = blockIdx.z;
+    int block_idx = blockIdx.x;
+    int group_size = gridDim.x;
+    int num_groups = gridDim.z;
+#if !defined(USE_ROCM)
+    if (concurrency < 0)
+    {
+        // Keep the same split-K reduction order as a host-sized launch, including
+        // the wider groups for sparsely populated tiers. All warps see the same counts.
+        int active = 0;
+        for (int i = 0; i < num_experts; i += 32)
+        {
+            const int e = i + (threadIdx.x & 31);
+            const int n = e < num_experts ? (int) expert_count[e] : 0;
+            const bool selected = n > 0 && n <= max_tokens_per_expert && n >= count_lo && n <= count_hi;
+            active += __popc(__ballot_sync(0xffffffff, selected));
+        }
+        if (!active) return;
+        num_groups = min(-concurrency, active);
+        group_size = min((int) gridDim.x / num_groups, MOE_MAX_SMS_PER_EXPERT);
+        group_idx = blockIdx.x / group_size;
+        if (group_idx >= num_groups) return;
+        block_idx = blockIdx.x % group_size;
+    }
+#endif
     const int block_threads = EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16;  // blockDim.x
     const int group_threads = group_size * block_threads;
     const int warp_id = threadIdx.x / 32;
@@ -367,18 +394,18 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
                 int tm;
                 if constexpr (M_TILE >= 64)
                 {
-                    if (size_m > 32)      { moe_gemm_tile<t_bits, cb, 64, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K); tm = 64; }
-                    else if (size_m > 16) { moe_gemm_tile<t_bits, cb, 32, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K); tm = 32; }
-                    else                  { moe_gemm_tile<t_bits, cb, 16, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K); tm = 16; }
+                    if (size_m > 32)      { moe_gemm_tile<t_bits, cb, 64, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K, block_idx, group_size); tm = 64; }
+                    else if (size_m > 16) { moe_gemm_tile<t_bits, cb, 32, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K, block_idx, group_size); tm = 32; }
+                    else                  { moe_gemm_tile<t_bits, cb, 16, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K, block_idx, group_size); tm = 16; }
                 }
                 else if constexpr (M_TILE == 32)
                 {
-                    if (size_m > 16)      { moe_gemm_tile<t_bits, cb, 32, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K); tm = 32; }
-                    else                  { moe_gemm_tile<t_bits, cb, 16, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K); tm = 16; }
+                    if (size_m > 16)      { moe_gemm_tile<t_bits, cb, 32, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K, block_idx, group_size); tm = 32; }
+                    else                  { moe_gemm_tile<t_bits, cb, 16, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K, block_idx, group_size); tm = 16; }
                 }
                 else
                 {
-                    moe_gemm_tile<t_bits, cb, 16, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K); tm = 16;
+                    moe_gemm_tile<t_bits, cb, 16, MOE_TILESIZE_N, t_half>(in_addr, trellis, out_addr, size_m, size_k, size_n, locks, K, block_idx, group_size); tm = 16;
                 }
                 in_addr += tm * size_k;
                 out_addr += tm * size_n;

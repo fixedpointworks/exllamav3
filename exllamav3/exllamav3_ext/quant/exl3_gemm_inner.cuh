@@ -42,7 +42,9 @@ void exl3_gemm_kernel_inner
     // partial sums of blocks sharing a column (null: they hand a running sum from one to the next), and the
     // slot of this grid's first block
     float* slots = nullptr,
-    int slot_base = 0
+    int slot_base = 0,
+    int slice_idx = blockIdx.x,
+    int num_slices = gridDim.x
 )
 {
     const int TILEBLOCKS_M = TILESIZE_M / 16;
@@ -112,9 +114,8 @@ void exl3_gemm_kernel_inner
     int blocks_n = tiles_n * TILEBLOCKS_N;
 
     // Start and end index of current slice, must span at least one tile
-    int num_slices = gridDim.x;
-    int slice_beg = tiles_k * tiles_n * blockIdx.x / num_slices;
-    int slice_end = tiles_k * tiles_n * (blockIdx.x + 1) / num_slices;
+    int slice_beg = tiles_k * tiles_n * slice_idx / num_slices;
+    int slice_end = tiles_k * tiles_n * (slice_idx + 1) / num_slices;
     int slice_len = slice_end - slice_beg;
     if (slice_len < 1) return;
 
@@ -899,7 +900,7 @@ void exl3_gemm_kernel_inner
         {
             if (slots && !last)
             {
-                if (!sub_k) write_slot(slot_base + blockIdx.x);
+                if (!sub_k) write_slot(slot_base + slice_idx);
                 barrier_release(lock, lock_d, false);
                 clear_frag_c();
                 return;
@@ -915,7 +916,7 @@ void exl3_gemm_kernel_inner
                 // The blocks after this one whose slices reach into the column, empty slices skipped
                 const int total = tiles_k * tiles_n;
                 const int col_end = slice2_n * tiles_k + tiles_k - 1;
-                for (int b = blockIdx.x + 1; b < num_slices; ++b)
+                for (int b = slice_idx + 1; b < num_slices; ++b)
                 {
                     const int beg = total * b / num_slices;
                     if (beg > col_end) break;

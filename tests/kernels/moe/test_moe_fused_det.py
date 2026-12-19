@@ -169,6 +169,14 @@ def test_fused_row_tiles_match_single_launch(device, dims):
     assert (prod - single).abs().max().item() <= 2e-3 * single.abs().max().item(), \
         "tiered launches vs single beyond fp32 rounding"
 
+    if getattr(ext, "HAS_MOE_DEVICE_PLAN", False):
+        dynamic = torch.full_like(prod, float("nan"))
+        run(129, 256, 64, -2, dynamic)  # Empty tier, including the scheduler reset.
+        run(33, CAP, 64, -2, dynamic)
+        run(17, 32, 32, -2, dynamic)
+        run(1, 16, 16, -2, dynamic)
+        torch.testing.assert_close(dynamic, prod, rtol = 0, atol = 0)
+
 
 def test_fused_det_foreign_sentinel(device):
     """Expert-parallel shard: picks outside the local slice map to the sentinel bucket E of expert_count. The
