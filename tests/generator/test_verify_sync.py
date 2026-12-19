@@ -107,6 +107,33 @@ def _serial_job(**overrides):
     return job
 
 
+def test_mtp_lengths_survive_deferred_uploads(device):
+    """A backlogged stream can read every pinned source after the last draft step."""
+    pending = []
+
+    def forward(ids, params):
+        pending.append(params["cache_seqlens"])
+        return ids
+
+    g = Generator.__new__(Generator)
+    g.staging_buffers = {}
+    g.draft_calibrator = g.draft_cache = None
+    g.draft_model = SimpleNamespace(caps = {}, forward = forward, sample_from_state = lambda x, p: x)
+    head = SimpleNamespace(device = torch.device("cpu"), prepare_for_device = lambda x, p: x)
+    g.model = SimpleNamespace(modules = [head], logit_layer_idx = 0)
+    g.draft_input_ids_pinned = torch.zeros((2, 1), dtype = torch.long, pin_memory = True)
+    g.draft_ids_pinned = torch.empty((2, 8), dtype = torch.long, pin_memory = True)
+    g.active_jobs = []
+    for pos in (255, 511):
+        seq = SimpleNamespace(kv_position = pos, block_index_tensor = torch.zeros((1, 3), dtype = torch.int32))
+        g.active_jobs.append(_serial_job(sequences = [seq], mtp_last_hidden = torch.zeros(1, 1, 1),
+                                         mtp_last_aux = [], get_input_ids_list = lambda: [torch.zeros(1, 1)]))
+
+    g.iterate_draftmodel_mtp_gen([], 8)
+    uploaded = torch.stack([t.to(device, non_blocking = True) for t in pending])
+    assert torch.equal(uploaded.cpu(), torch.tensor([255, 511]) + torch.arange(8)[:, None])
+
+
 def test_image_alias_table_tracks_the_window_without_resetting_mrope():
     from exllamav3.tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 
