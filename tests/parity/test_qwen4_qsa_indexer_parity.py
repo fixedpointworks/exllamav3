@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from testlib.attention import hf_qsa_mask
+
 pytestmark = [pytest.mark.hf, pytest.mark.model("qwen4-exp-stub-hf")]
 
 KEY = "model.language_model.layers.3.self_attn.indexer"
@@ -77,8 +79,7 @@ def test_mask_vs_hf(setup, ex_budget, device):
     hf = Qwen4ExpTextQSAIndexer(cfg, layer_idx = 3).half().to(device)
     hf.load_state_dict({n: setup.gt(f"{KEY}.{n}").half()
                         for n in ("index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight")})
-    hf_mask = hf(setup.hidden, (setup.cos, setup.sin), setup.causal, past_key_values = None)
-    hf_mask = (hf_mask & setup.causal).squeeze(1)                    # (B, S, S), incl. causality
+    hf_mask = hf_qsa_mask(hf, cfg, setup.hidden, (setup.cos, setup.sin), setup.causal)
     ex_mask, _ = ex_budget.build_mask(setup.hidden, None, setup.rope, {})
     mismatch = (hf_mask != ex_mask).sum().item()
     assert mismatch == 0, f"selection mask: {mismatch} mismatched entries of {hf_mask.numel()}"

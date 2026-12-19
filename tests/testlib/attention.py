@@ -16,6 +16,18 @@ import torch
 from exllamav3.constants import PAGE_SIZE
 
 
+def hf_qsa_mask(indexer, config, hidden, positions, causal):
+    """Unpadded (B, S, S) token selection from the Qwen4 reference indexer."""
+    from transformers import masking_utils
+
+    # Transformers 5.26 takes cumulative counts and returns causal KV indices.
+    if hasattr(masking_utils, "create_compression_mask"):
+        counts = masking_utils.create_compression_mask(config, hidden, None)
+        indices = indexer(hidden, positions, counts)
+        return masking_utils.build_selection_mask(indices, hidden.shape[1])
+    return (indexer(hidden, positions, causal, None) & causal).squeeze(1)
+
+
 def ref_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = True,
              window: int | None = None) -> torch.Tensor:
     """fp32 reference: q (B, Q, H, D) attends to k / v (B, T, KVH, D) with GQA (H a multiple of KVH). The query

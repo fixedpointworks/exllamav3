@@ -15,6 +15,7 @@ from exllamav3.modules import Attention, RMSNorm
 from exllamav3.modules.qsa_indexer import QSAIndexer, _rope as qsa_rope
 from exllamav3.tokenizer import MMEmbedding
 from exllamav3.util.rope import RoPE, RopeSettings, RopeStyle
+from testlib.attention import hf_qsa_mask
 from testlib.checkpoint import module_config
 from testlib.exl3 import checkpoint_tensors, generator as make_gen
 from testlib.parity import mutated, rfn
@@ -197,7 +198,7 @@ def test_qsa_mrope_vs_hf_indexer(tmp_path, device):
         cos_full = torch.cat((full_freqs.cos(), full_freqs.cos()), dim = -1).half()
         sin_full = torch.cat((full_freqs.sin(), full_freqs.sin()), dim = -1).half()
         causal = torch.tril(torch.ones(S, S, dtype = torch.bool, device = device)).view(1, 1, S, S)
-        hf_mask = (hf_idx(x, (cos_full, sin_full), causal, past_key_values = None) & causal).squeeze(1)
+        hf_mask = hf_qsa_mask(hf_idx, hf_cfg, x, (cos_full, sin_full), causal)
 
         # 1. Non-cached build_mask with MRoPE inv_freq
         ex_mask, _ = idx.build_mask(x, None, attn.rope, {"inv_freq": full_freqs})
